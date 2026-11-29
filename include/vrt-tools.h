@@ -383,9 +383,9 @@ bool vrt_process(uint32_t* buffer, uint32_t size, context_type* vrt_context, pac
         }
         offset += rv;
 
-        vrt_context->stream_id = f.stream_id;
-
         if (f.stream_id & vrt_packet->channel_filt) {
+            vrt_context->stream_id = f.stream_id;
+
             struct vrt_if_context c;
             rv = vrt_read_if_context(buffer + offset, ZMQ_BUFFER_SIZE - offset, &c, true);
             if (rv < 0) {
