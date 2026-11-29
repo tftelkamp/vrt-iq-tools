@@ -36,11 +36,6 @@
 #include <vrt/vrt_write.h>
 #include <vrt/vrt_read.h>
 
-// UDP
-#include <sys/socket.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
-
 // VRT tools functions
 #include "vrt-tools.h"
 
@@ -623,7 +618,7 @@ void cw_transmit_worker(uhd::tx_streamer::sptr tx_streamer,
 int UHD_SAFE_MAIN(int argc, char* argv[])
 {
     // variables to be set by po
-    std::string file, type, ant_list, subdev, tx_subdev, tx_ant, ref, channel_list, gain_list, freq_list, udp_forward, merge_address_list, merge_port_list;
+    std::string file, type, ant_list, subdev, tx_subdev, tx_ant, ref, channel_list, gain_list, freq_list, merge_address_list, merge_port_list;
     std::string mixer_sideband;
     size_t total_num_samps, spb;
     uint16_t instance, port;
@@ -692,7 +687,6 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
         ("gpio", "enable GPIO (TX)")
         ("gpio-delay", po::value<double>(&gpio_delay)->default_value(50), "GPIO advance/delay (ms)")
         ("setup", po::value<double>(&setup_time)->default_value(1.0), "seconds of setup time")
-        ("udp", po::value<std::string>(&udp_forward), "VRT UDP forward address")
         ("progress", "periodically display short-term bandwidth")
         ("stats", "show average bandwidth on exit")
         ("pps", "use external pps signal")
@@ -733,7 +727,6 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
     bool stats                  = vm.count("stats") > 0;
     bool null                   = vm.count("null") > 0;
     bool continue_on_bad_packet = vm.count("continue") > 0;
-    bool enable_udp             = vm.count("udp") > 0;
     bool enable_temp            = vm.count("temp") > 0;
     bool enable_mixer           = vm.count("mixer-freq") > 0;
     bool enable_cw              = vm.count("cw") > 0 or enable_mixer;
@@ -925,29 +918,6 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                 return zmq_fail("connect to", connect_string);
             zmq_setsockopt(merge_zmq[i], ZMQ_SUBSCRIBE, "", 0);
         }
-    }
-
-    // UDP VRT
-
-    int sockfd;
-    struct sockaddr_in servaddr, cliaddr;
-    if (enable_udp) {
-
-        printf("Enable UDP\n");
-
-        // Creating socket file descriptor
-        if ( (sockfd = socket(AF_INET, SOCK_DGRAM, 0)) < 0 ) {
-            perror("socket creation failed");
-            exit(EXIT_FAILURE);
-        }
-
-        memset(&servaddr, 0, sizeof(servaddr));
-        memset(&cliaddr, 0, sizeof(cliaddr));
-
-        // Filling server information
-        servaddr.sin_family    = AF_INET; // IPv4
-        servaddr.sin_addr.s_addr = inet_addr(udp_forward.c_str()); /* Server's Address   */
-        servaddr.sin_port = htons(50000);  // 4991?
     }
 
     // create a usrp device
@@ -1647,13 +1617,6 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                 else
                     zmq_send (zmq_server[0], buffer, rv*4, 0);
 
-                if (enable_udp) {
-                    if (sendto(sockfd, buffer, rv*4, 0,
-                         (struct sockaddr *)&servaddr, sizeof(servaddr)) < 0)
-                    {
-                       printf("UDP fail\n");
-                    }
-                }
             }
             context_changed = false;
         }
@@ -1682,14 +1645,6 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                 zmq_msg_send(&msg, zmq_server[0], 0);
             zmq_msg_close(&msg);
 
-            // UDP
-            if (enable_udp) {
-                if (sendto(sockfd, zmq_msg_data(&msg), VRT_DATA_PACKET_SIZE*4, 0,
-                             (struct sockaddr *)&servaddr, sizeof(servaddr)) < 0)
-                {
-                   printf("UDP fail\n");
-                }
-            }
         }
 
         // Merge
