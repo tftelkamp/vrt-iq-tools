@@ -104,6 +104,7 @@ enum RTL_TCP_COMMANDS {
 };
 
 #include "vrt-tools.h"
+#include "vrt-rx-queue.h" // vrt_rx_print_progress()
 
 namespace po = boost::program_options;
 
@@ -138,21 +139,6 @@ static volatile sig_atomic_t stop_signal_called = 0;
 void sig_int_handler(int)
 {
     stop_signal_called = 1;
-}
-
-template <typename samp_type> inline float get_abs_val(samp_type t)
-{
-    return std::fabs(t);
-}
-
-inline float get_abs_val(std::complex<int16_t> t)
-{
-    return std::fabs(t.real());
-}
-
-inline float get_abs_val(std::complex<int8_t> t)
-{
-    return std::fabs(t.real());
 }
 
 /* Uniform random numbers in [0,1) for the dither (xorshift64). */
@@ -461,6 +447,7 @@ int main(int argc, char* argv[])
         // Track time and samps between updating the BW summary
         auto last_update                     = start_time;
         unsigned long long last_update_samps = 0;
+        std::vector<int16_t> progress_samps;
 
         bool first_frame = true;
         bool int_second = int_second_option;
@@ -749,28 +736,16 @@ int main(int argc, char* argv[])
                     const double time_since_last_update_s =
                         std::chrono::duration<double>(time_since_last_update).count();
                     const double rate = double(last_update_samps) / time_since_last_update_s;
-                    std::cout << "\t" << (rate / 1e6) << " Msps, ";
 
                     last_update_samps = 0;
                     last_update       = now;
 
-                    float sum_i = 0;
-                    uint32_t clip_i = 0;
-
-                    double datatype_max = 32768.;
-
-                    for (uint32_t i=0; i<vrt_packet.num_rx_samps; i++ ) {
-                        auto sample_i = get_abs_val((std::complex<int16_t>)buffer[vrt_packet.offset+i]);
-                        sum_i += sample_i;
-                        if (sample_i > datatype_max*0.99)
-                            clip_i++;
-                    }
-                    sum_i = sum_i/vrt_packet.num_rx_samps;
-                    std::cout << boost::format("%.0f") % (100.0*log2(sum_i)/log2(datatype_max)) << "% I (";
-                    std::cout << boost::format("%.0f") % ceil(log2(sum_i)+1) << " of ";
-                    std::cout << (int)ceil(log2(datatype_max)+1) << " bits), ";
-                    std::cout << "" << boost::format("%.0f") % (100.0*clip_i/vrt_packet.num_rx_samps) << "% I clip, ";
-                    std::cout << std::endl;
+                    // The level of the 16 bit samples of the VRT stream, as
+                    // the SDR tools report it.
+                    progress_samps.resize(2*(size_t)vrt_packet.num_rx_samps);
+                    memcpy(progress_samps.data(), &buffer[vrt_packet.offset],
+                        progress_samps.size()*sizeof(int16_t));
+                    vrt_rx_print_progress(rate, channel, progress_samps.data(), vrt_packet.num_rx_samps);
 
                 }
             }
