@@ -1711,9 +1711,9 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                     break;
                 }
 
-                // Channel
+                // Channel: stream ID bit = position in --usrp-channel, as in the data stream
                 size_t ch = 0;
-                while (ch < channel_nums.size() and not (f.stream_id & (1u << channel_nums[ch])))
+                while (ch < channel_nums.size() and not (f.stream_id & (1u << ch)))
                     ch++;
 
                 if (ch == channel_nums.size()) {
