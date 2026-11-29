@@ -25,6 +25,16 @@
 #include <mutex>
 #include <vector>
 
+#include <pthread.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/thread_policy.h>
+#endif
+
 #include "vrt-tools.h"
 
 struct vrt_rx_block {
@@ -69,6 +79,76 @@ inline struct vrt_time_ps vrt_time_before_samples(struct vrt_time_ps t, uint64_t
     }
     t.frac_ps -= back_ps;
     return t;
+}
+
+/* Give the calling thread realtime (SCHED_RR) scheduling.
+ *
+ * The priority is 1 to 99, as on Linux. It is brought within what the system
+ * offers (at most 47 on macOS), kept above the priority the thread has now,
+ * and lowered to what RLIMIT_RTPRIO allows a normal user. Returns the
+ * priority that was set, or 0 if realtime scheduling is not permitted.
+ *
+ * On Linux the threads that the caller starts afterwards inherit it. On macOS
+ * they do not: see vrt_set_realtime_priority_started_threads(). */
+inline int vrt_set_realtime_priority(int priority) {
+    int policy_now = SCHED_OTHER;
+    struct sched_param param;
+    param.sched_priority = 0;
+    pthread_getschedparam(pthread_self(), &policy_now, &param);
+
+    if (policy_now != SCHED_RR and policy_now != SCHED_FIFO)
+        priority = std::max(priority, param.sched_priority + 1);
+    priority = std::max(sched_get_priority_min(SCHED_RR),
+                        std::min(sched_get_priority_max(SCHED_RR), priority));
+
+    param.sched_priority = priority;
+    if (pthread_setschedparam(pthread_self(), SCHED_RR, &param) == 0)
+        return priority;
+
+#ifdef RLIMIT_RTPRIO
+    // Not permitted at this priority: try the highest one the limit allows.
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_RTPRIO, &limit) == 0 and limit.rlim_cur != RLIM_INFINITY
+        and limit.rlim_cur > 0 and limit.rlim_cur < (rlim_t)priority) {
+        param.sched_priority = (int)limit.rlim_cur;
+        if (pthread_setschedparam(pthread_self(), SCHED_RR, &param) == 0)
+            return param.sched_priority;
+    }
+#endif
+
+    return 0;
+}
+
+/* Give the threads that the driver has started the realtime scheduling of the
+ * caller as well. Call this once the driver is streaming, with the priority
+ * that vrt_set_realtime_priority() returned.
+ *
+ * Only macOS needs it: there a new thread does not inherit the scheduling of
+ * the thread that starts it, so the driver's USB threads would stay at normal
+ * priority. All threads of the process are raised, as they would be on Linux
+ * if they had been started after vrt_set_realtime_priority(). */
+inline void vrt_set_realtime_priority_started_threads(int priority) {
+#ifdef __APPLE__
+    thread_act_array_t threads;
+    mach_msg_type_number_t count = 0;
+    if (priority <= 0 or task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS)
+        return;
+
+    for (mach_msg_type_number_t i = 0; i < count; i++) {
+        // fixed priority (round robin) instead of timesharing
+        thread_extended_policy_data_t extended = {0};
+        thread_policy_set(threads[i], THREAD_EXTENDED_POLICY, (thread_policy_t)&extended,
+                          THREAD_EXTENDED_POLICY_COUNT);
+        // relative to the default priority of a thread, 31
+        thread_precedence_policy_data_t precedence = {priority - 31};
+        thread_policy_set(threads[i], THREAD_PRECEDENCE_POLICY, (thread_policy_t)&precedence,
+                          THREAD_PRECEDENCE_POLICY_COUNT);
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_act_t));
+#else
+    (void)priority;
+#endif
 }
 
 /* Queue one block of samples. Call this from the driver's callback.

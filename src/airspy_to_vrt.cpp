@@ -234,6 +234,7 @@ int main(int argc, char* argv[])
     uint16_t instance, port, merge_port;
     uint32_t stream_id;
     int hwm;
+    int rt_priority = 0;
     double gain = 0; // approximate, in dB
     double rate, freq, total_time = 0, setup_time, if_freq;
     bool merge;
@@ -274,6 +275,7 @@ int main(int argc, char* argv[])
         ("packing", "set packing for samples")
         ("progress", "periodically display short-term bandwidth")
         ("stats", "show average bandwidth on exit")
+        ("priority", po::value<int>(&rt_priority)->implicit_value(50), "realtime (SCHED_RR) scheduling, optionally with priority 1-99 (default 50)")
         ("int-second", "align start of reception to integer second")
         ("null", "run without streaming")
         ("continue", "don't abort on a bad packet")
@@ -299,6 +301,11 @@ int main(int argc, char* argv[])
                      "device to VRT.\n"
                   << std::endl;
         return ~0;
+    }
+
+    if (vm.count("priority") and (rt_priority < 1 or rt_priority > 99)) {
+        fprintf(stderr, "argument error: priority out of range (1 to 99)\n");
+        return EXIT_FAILURE;
     }
 
     bool bw_summary             = vm.count("progress") > 0;
@@ -612,10 +619,25 @@ int main(int argc, char* argv[])
 
     fprintf(stderr, "Gain: %.1f dB (approximate)\n", gain);
 
+    int realtime_priority = 0;
+    if (vm.count("priority")) {
+        // For this thread, and before the driver starts its threads: on
+        // Linux they inherit it.
+        realtime_priority = vrt_set_realtime_priority(rt_priority);
+        if (realtime_priority > 0)
+            fprintf(stderr, "Realtime scheduling: SCHED_RR, priority %d\n", realtime_priority);
+        else
+            fprintf(stderr, "Warning: realtime scheduling is not permitted (on Linux check RLIMIT_RTPRIO, "
+                            "/etc/security/limits.d); continuing without.\n");
+    }
+
     if( airspy_start_rx(device, rx_callback, &rx) != AIRSPY_SUCCESS ) {
         fprintf(stderr, "airspy_start() failed.\n");
         exit(1);
     }
+
+    // On macOS the driver's threads did not inherit the realtime scheduling.
+    vrt_set_realtime_priority_started_threads(realtime_priority);
 
     if( airspy_set_freq(device, (uint32_t)freq) != AIRSPY_SUCCESS ) {
         fprintf(stderr, "airspy_set_freq() failed.\n");

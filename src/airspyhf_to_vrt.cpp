@@ -154,6 +154,7 @@ int main(int argc, char* argv[])
     std::string merge_address, dev_given, agc_threshold;
     uint16_t instance, port, merge_port;
     int hwm;
+    int rt_priority = 0;
     int32_t ppb = 0;
     uint32_t att = 0;
     double rate, freq, setup_time, if_freq, scale_db;
@@ -184,6 +185,7 @@ int main(int argc, char* argv[])
         ("ppb", po::value<int32_t>(&ppb), "frequency calibration in ppb, for this run (default is the value stored in the device)")
         ("progress", "periodically display short-term bandwidth")
         ("stats", "show average bandwidth on exit")
+        ("priority", po::value<int>(&rt_priority)->implicit_value(50), "realtime (SCHED_RR) scheduling, optionally with priority 1-99 (default 50)")
         ("int-second", "align start of reception to integer second")
         ("instance", po::value<uint16_t>(&instance)->default_value(0), "VRT ZMQ instance")
         ("port", po::value<uint16_t>(&port), "VRT ZMQ port")
@@ -205,6 +207,11 @@ int main(int argc, char* argv[])
                      "device to VRT.\n"
                   << std::endl;
         return ~0;
+    }
+
+    if (vm.count("priority") and (rt_priority < 1 or rt_priority > 99)) {
+        fprintf(stderr, "argument error: priority out of range (1 to 99)\n");
+        return EXIT_FAILURE;
     }
 
     bool bw_summary    = vm.count("progress") > 0;
@@ -405,11 +412,26 @@ int main(int argc, char* argv[])
     rx.queue.rate       = rate;
     rx.queue.max_blocks = 256; // transfers are only a few thousand samples
 
+    int realtime_priority = 0;
+    if (vm.count("priority")) {
+        // For this thread, and before the driver starts its threads: on
+        // Linux they inherit it.
+        realtime_priority = vrt_set_realtime_priority(rt_priority);
+        if (realtime_priority > 0)
+            fprintf(stderr, "Realtime scheduling: SCHED_RR, priority %d\n", realtime_priority);
+        else
+            fprintf(stderr, "Warning: realtime scheduling is not permitted (on Linux check RLIMIT_RTPRIO, "
+                            "/etc/security/limits.d); continuing without.\n");
+    }
+
     if (airspyhf_start(device, rx_callback, &rx) != AIRSPYHF_SUCCESS) {
         fprintf(stderr, "airspyhf_start() failed.\n");
         airspyhf_close(device);
         return EXIT_FAILURE;
     }
+
+    // On macOS the driver's threads did not inherit the realtime scheduling.
+    vrt_set_realtime_priority_started_threads(realtime_priority);
 
     // The device tunes in steps of 1 kHz; the library takes out the rest, and
     // the calibration, by rotating the samples.
