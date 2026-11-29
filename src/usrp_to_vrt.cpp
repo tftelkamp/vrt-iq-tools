@@ -1712,53 +1712,57 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                 }
 
                 // Channel
-                uint32_t ch = 0;
-                while(not (f.stream_id & (1 << channel_nums[ch]) ) )
+                size_t ch = 0;
+                while (ch < channel_nums.size() and not (f.stream_id & (1u << channel_nums[ch])))
                     ch++;
 
-                uint32_t control_channel = channel_nums[ch];
+                if (ch == channel_nums.size()) {
+                    printf("    Ignoring control context: stream ID 0x%08x matches no RX channel.\n", f.stream_id);
+                } else {
+                    uint32_t control_channel = channel_nums[ch];
 
-                printf("    Channel: %u\n", control_channel);
+                    printf("    Channel: %u\n", control_channel);
 
-                bool mixed_channel = enable_mixer and (control_channel == mixer_rx_channel);
+                    bool mixed_channel = enable_mixer and (control_channel == mixer_rx_channel);
 
-                // not timed by a GPIO command of the transmit thread
-                std::lock_guard<std::mutex> cmd_lock(usrp_cmd_mutex);
+                    // not timed by a GPIO command of the transmit thread
+                    std::lock_guard<std::mutex> cmd_lock(usrp_cmd_mutex);
 
-                if (c.has.if_band_offset and not mixed_channel) {
-                    lo_offset = c.if_band_offset;
+                    if (c.has.if_band_offset and not mixed_channel) {
+                        lo_offset = c.if_band_offset;
+                    }
+
+                    if ((c.has.rf_reference_frequency || c.has.if_band_offset) and mixed_channel) {
+                        printf("    Ignoring frequency change on the mixer channel.\n");
+                    } else if (c.has.rf_reference_frequency || c.has.if_band_offset) {
+                        if (c.has.rf_reference_frequency)
+                            freq = (double)round(c.rf_reference_frequency);
+                        std::cout << boost::format("    Setting RX Freq: %f MHz...") % (freq / 1e6)
+                                  << std::endl;
+                        std::cout << boost::format("    Setting RX LO Offset: %f MHz...") % (lo_offset / 1e6)
+                                  << std::endl;
+                        uhd::tune_request_t tune_request(freq, lo_offset);
+                        if (vm.count("int-n"))
+                            tune_request.args = uhd::device_addr_t("mode_n=integer");
+                        usrp->set_rx_freq(tune_request, control_channel);
+                        std::cout << boost::format("    Actual RX Freq: %f MHz...")
+                                         % (usrp->get_rx_freq(control_channel) / 1e6)
+                                  << std::endl;
+                    }
+                    if (c.has.gain) {
+                        double gain = c.gain.stage1;
+                        std::cout << boost::format("    Setting RX Gain: %f dB...") % gain << std::endl;
+                        usrp->set_rx_gain(gain, control_channel);
+                        std::cout << boost::format("    Actual RX Gain: %f dB...")
+                                         % usrp->get_rx_gain(control_channel)
+                                  << std::endl;
+                    }
+
+                    last_context = start_time - std::chrono::milliseconds(2*VRT_CONTEXT_INTERVAL); // Trigger context update (next)
+
+                    context_changed = true;
+
                 }
-
-                if ((c.has.rf_reference_frequency || c.has.if_band_offset) and mixed_channel) {
-                    printf("    Ignoring frequency change on the mixer channel.\n");
-                } else if (c.has.rf_reference_frequency || c.has.if_band_offset) {
-                    if (c.has.rf_reference_frequency)
-                        freq = (double)round(c.rf_reference_frequency);
-                    std::cout << boost::format("    Setting RX Freq: %f MHz...") % (freq / 1e6)
-                              << std::endl;
-                    std::cout << boost::format("    Setting RX LO Offset: %f MHz...") % (lo_offset / 1e6)
-                              << std::endl;
-                    uhd::tune_request_t tune_request(freq, lo_offset);
-                    if (vm.count("int-n"))
-                        tune_request.args = uhd::device_addr_t("mode_n=integer");
-                    usrp->set_rx_freq(tune_request, control_channel);
-                    std::cout << boost::format("    Actual RX Freq: %f MHz...")
-                                     % (usrp->get_rx_freq(control_channel) / 1e6)
-                              << std::endl;
-                }
-                if (c.has.gain) {
-                    double gain = c.gain.stage1;
-                    std::cout << boost::format("    Setting RX Gain: %f dB...") % gain << std::endl;
-                    usrp->set_rx_gain(gain, control_channel);
-                    std::cout << boost::format("    Actual RX Gain: %f dB...")
-                                     % usrp->get_rx_gain(control_channel)
-                              << std::endl;
-                }
-
-                last_context = start_time - std::chrono::milliseconds(2*VRT_CONTEXT_INTERVAL); // Trigger context update (next)
-
-                context_changed = true;
-
             }
         }
 

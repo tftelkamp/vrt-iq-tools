@@ -675,11 +675,9 @@ int main(int argc, char* argv[])
                     }
 
                     // Channel
-                    uint32_t ch = 0;
-                    while(not (f.stream_id & (1 << ch) ) )
-                        ch++;
+                    int ch = vrt_stream_id_to_channel(f.stream_id);
 
-                    printf("    Channel: %u\n", ch);
+                    printf("    Channel: %d\n", ch);
 
                     // Freq
                     if (c.has.rf_reference_frequency) {

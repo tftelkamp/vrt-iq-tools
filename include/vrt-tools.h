@@ -326,14 +326,17 @@ bool check_packet_count(int8_t counter, context_type* vrt_context) {
     }
 }
 
+// Channel number encoded in a stream ID bitmask (lowest set bit), or -1 for stream ID 0
+inline int vrt_stream_id_to_channel(uint32_t stream_id) {
+    return stream_id ? __builtin_ctz(stream_id) : -1;
+}
+
 void vrt_print_context(context_type* vrt_context) {
 
-    uint32_t ch=0;
-    while(not (vrt_context->stream_id & (1 << ch) ) )
-            ch++;
+    int ch = vrt_stream_id_to_channel(vrt_context->stream_id);
 
     printf("# VRT Context:\n");
-    printf("#    Stream ID (channel): %u (%u)\n", vrt_context->stream_id, ch);
+    printf("#    Stream ID (channel): %u (%d)\n", vrt_context->stream_id, ch);
     printf("#    Sample Rate [samples per second]: %i\n", vrt_context->sample_rate);
     printf("#    RF Freq [Hz]: %lld\n", (long long int)vrt_context->rf_freq);
     printf("#    RF frac. Freq [Hz]: %e\n", vrt_context->rf_frac_freq);

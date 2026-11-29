@@ -469,15 +469,13 @@ int main(int argc, char* argv[])
                 printf("# %%ECSV 1.0\n");
                 printf("# ---\n");
 
-                uint32_t ch=0;
-                while(not (vrt_context[0].stream_id & (1 << ch) ) )
-                    ch++;
+                int ch = vrt_stream_id_to_channel(vrt_context[0].stream_id);
 
                 printf("# delimiter: \',\'\n");
                 printf("# meta: !!omap\n");
                 printf("# - vrt: !!omap\n");
                 printf("#   - {stream_id: %u}\n", vrt_context[0].stream_id);
-                printf("#   - {channel: %u}\n", ch);
+                printf("#   - {channel: %d}\n", ch);
                 printf("#   - {sample_rate: %.1f}\n", (float)vrt_context[0].sample_rate);
                 printf("#   - {frequency: %.1f}\n", (double)vrt_context[0].rf_freq);
                 printf("#   - {frequency1: %.1f}\n", (double)vrt_context[0].rf_freq);
