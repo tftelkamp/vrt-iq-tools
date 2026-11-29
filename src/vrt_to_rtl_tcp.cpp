@@ -325,7 +325,7 @@ int main(int argc, char* argv[])
         /* VRT Configure */
         vrt_init_context_packet(&pc);
 
-        pc.fields.stream_id = 0;
+        pc.fields.stream_id = 1 << channel;
 
         pc.if_context.has.bandwidth   = false;
         pc.if_context.has.sample_rate = false;
