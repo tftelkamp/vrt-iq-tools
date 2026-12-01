@@ -382,7 +382,7 @@ int main(int argc, char* argv[])
     uint16_t tx_gain;
     uint16_t rx_gain_arg = 0;
     int hwm;
-    double rate, bw, freq, total_time, setup_time, tx_freq, if_freq, pps_offset;
+    double rate, bw, analog_bw, freq, total_time, setup_time, tx_freq, if_freq, pps_offset;
     bool merge;
 
     std::string args;
@@ -402,6 +402,9 @@ int main(int argc, char* argv[])
         ("gain", po::value<uint16_t>(&rx_gain_arg), "gain index for the RF chain (automatic gain if not set)")
         ("bw", po::value<double>(&bw),
             "channel bandwidth in Hz, RX and TX (RF IC FIR passband, analog filter set to match; default 0.8 x rate)")
+        ("analog-bw", po::value<double>(&analog_bw),
+            "RX analog filter bandwidth in Hz, overriding the one set from --bw (3rd order Butterworth, "
+            "corner at 0.7 x this value; needs libsidekiq 4.17 or later)")
         ("ref", po::value<std::string>(&ref)->default_value("internal"), "reference source (internal, external)")
         ("tx", "enable tx")
         ("tx-freq", po::value<double>(&tx_freq)->default_value(0.0), "TX RF center frequency in Hz")
@@ -460,6 +463,18 @@ int main(int argc, char* argv[])
     if (card_arg >= SKIQ_MAX_NUM_CARDS) {
         fprintf(stderr, "Error: card number %u out of range (0-%u)\n", card_arg,
                 SKIQ_MAX_NUM_CARDS - 1);
+        return EXIT_FAILURE;
+    }
+
+#if LIBSIDEKIQ_VERSION < 41700
+    if (vm.count("analog-bw")) {
+        fprintf(stderr, "Error: --analog-bw requires libsidekiq 4.17 or later (built with %d.%d.%d)\n",
+                LIBSIDEKIQ_VERSION_MAJOR, LIBSIDEKIQ_VERSION_MINOR, LIBSIDEKIQ_VERSION_PATCH);
+        return EXIT_FAILURE;
+    }
+#endif
+    if (vm.count("analog-bw") and (analog_bw < 1 or analog_bw > 4e9)) {
+        fprintf(stderr, "Error: invalid analog filter bandwidth %f\n", analog_bw);
         return EXIT_FAILURE;
     }
 
@@ -634,6 +649,30 @@ int main(int argc, char* argv[])
                 printf("Warning: Tx sample rate or bandwidth does not match the requested value.\n");
         }
     }
+
+#if LIBSIDEKIQ_VERSION >= 41700
+    // The RX analog filter follows the channel bandwidth; --analog-bw overrides
+    // it, after the sample rate and bandwidth calls above, which reset it.
+    if (vm.count("analog-bw")) {
+        status = skiq_write_rx_analog_filter_bandwidth(card, curr_rx_hdl, (uint32_t)analog_bw);
+        if (status != 0)
+            return fail("failed to set the Rx analog filter bandwidth", status);
+    }
+    uint32_t analog_bandwidth = 0;
+    status = skiq_read_rx_analog_filter_bandwidth(card, curr_rx_hdl, &analog_bandwidth);
+    if (status == 0) {
+        if (vm.count("analog-bw"))
+            printf("Info: requested analog filter bandwidth is %u\n", (uint32_t)analog_bw);
+        printf("Info: actual analog filter bandwidth is %u\n", analog_bandwidth);
+        // the RF IC limits it (AD9361: 400 kHz to 56 MHz)
+        if (vm.count("analog-bw") and std::fabs(analog_bandwidth - analog_bw) > 0.01 * analog_bw)
+            printf("Warning: analog filter bandwidth does not match the requested value.\n");
+    } else if (vm.count("analog-bw")) {
+        return fail("failed to read the Rx analog filter bandwidth", status);
+    } else {
+        printf("Info: analog filter bandwidth not available (status %" PRIi32 ")\n", status);
+    }
+#endif
 
     /* tune the Rx chain to the requested freq */
     status = skiq_write_rx_LO_freq(card, curr_rx_hdl, (uint64_t)freq);
