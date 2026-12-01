@@ -48,6 +48,7 @@ Alternatively, the project can be built with the Makefile. To do that, edit the 
 * `iio_to_vrt`: Create VRT stream from an IIO device, such as the [ADALM-PLUTO](https://www.analog.com/en/resources/evaluation-hardware-and-software/evaluation-boards-kits/adalm-pluto.html).
 * `sidekiq_to_vrt`: Create VRT stream from an [Epiq Sidekiq](https://epiqsolutions.com) SDR (mPCIe, M.2). With `--pps` the clock is synchronized to an external PPS (e.g. from GPS), and with `--pps-track` the timestamps follow the PPS edges.
 * `sigmf_to_vrt`: Create VRT stream from [SigMF](https://sigmf.org) recording, or with `--vrt` from a VRT recording.
+* `vita49_to_vrt`: Convert a VITA 49.0 stream from another device, received over UDP, into a VRT stream. Unpacks signed fixed-point complex samples of 4 to 12 bits (any size from 1 to 16 bits works), link- or processing-efficient packed, to 16-bit ci16_le, MSB-aligned so the Reference Level still holds, and repackets them into packets of 10000 samples. Context (frequency, rate, bandwidth, gain, reference level) is taken from the incoming context packets.
 * `play_vrt`: Create VRT stream from [SigMF](https://sigmf.org) recording, intended for transmitting.
 
 ### Clients:
