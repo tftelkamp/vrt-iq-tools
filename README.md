@@ -77,6 +77,7 @@ Alternatively, the project can be built with the Makefile. To do that, edit the 
 * `vrt_to_fifo`: Write IQ to a fifo buffer.
 * `vrt_to_udp`: Stream IQ as fc32 UDP packets.
 * `vrt_to_dada`: Stream to a [psrdada](https://psrdada.sourceforge.net/) ring buffer, to be used with pulsar software such as [dspsr](https://dspsr.sourceforge.net/).
+* `vrt_to_vita49`: Send a channel as a standard VITA 49.0 stream over UDP, the reverse of `vita49_to_vrt`. Reduces the 16-bit samples to 1 to 16 bits per component (`--bits`, with optional `--gain`), packs them big-endian (link- or processing-efficient), and splits them into packets that fit the MTU. The reported bandwidth is limited to the sample rate (`--bandwidth` sets it), and `--rf-freq` relabels the RF frequency. Stream ID, Class ID, timestamp type, trailer and pacing are configurable; `--profile spectralnet` matches the format of an RT Logic SpectralNet appliance.
 * `vrt_to_vdif`: Write a single channel as [VDIF](https://vlbi.org/vlbi-standards/vdif/) data frames, for VLBI correlators such as [DiFX](https://www.atnf.csiro.au/vlbi/dokuwiki/doku.php/difx/start). Supports the 1- and 2-bit streams of `vrt_quantize` as well as 16-bit streams. VRT metadata that has no place in a VDIF header is written to a `.vdif-meta` file.
 * `vrt_soapy`: Make existing VRT instances (on localhost, on standard ports) available as [Soapy](https://github.com/pothosware/SoapySDR) devices.
 
