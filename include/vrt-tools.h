@@ -545,7 +545,7 @@ void vrt_init_context_packet(struct vrt_packet* pc) {
     pc->if_context.has.if_reference_frequency = true;
     pc->if_context.has.rf_reference_frequency = true;
     pc->if_context.has.if_band_offset = true;
-    pc->if_context.has.reference_level = true;
+    pc->if_context.has.reference_level = false; // not measured; 0 would claim 0 dBm
     pc->if_context.has.gain = true;
     pc->if_context.has.timestamp_adjustment = true;
     pc->if_context.has.timestamp_calibration_time = true;
