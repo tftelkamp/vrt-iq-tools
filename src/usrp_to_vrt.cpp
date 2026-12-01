@@ -1597,8 +1597,10 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                         pps_frac_time -= pps_offset;
                         if (pps_frac_time > 0.5)
                             pps_frac_time -= 1;
+                        // pps_frac_time is how far the stream time is ahead of the PPS. VITA 49.0
+                        // (Rule 7.1.5.13-1) adds the adjustment to the timestamps, so it is the negative.
                         pc.if_context.has.timestamp_adjustment = true;
-                        pc.if_context.timestamp_adjustment = (int64_t)(pps_frac_time*1e12);
+                        pc.if_context.timestamp_adjustment = -(int64_t)(pps_frac_time*1e12);
                     } else {
                         pc.if_context.has.timestamp_adjustment = false;
                     }

@@ -56,6 +56,18 @@ int sockfd, connfd;
 
 namespace po = boost::program_options;
 
+// Timestamp adjustment in picoseconds from the metadata of vrt_to_sigmf, in seconds. The current key,
+// vrt:timestamp_adjustment, has the VITA 49.0 sign (added to the timestamps). Recordings made before
+// that have vrt:time_adjust, with the opposite sign.
+static int64_t sigmf_timestamp_adjustment(const pt::ptree& root)
+{
+    if (auto adjustment = root.get_optional<double>("global.vrt:timestamp_adjustment"))
+        return (int64_t)llround(*adjustment * 1e12);
+    if (auto adjustment = root.get_optional<double>("global.vrt:time_adjust"))
+        return -(int64_t)llround(*adjustment * 1e12);
+    return 0;
+}
+
 static bool stop_signal_called = false;
 void sig_int_handler(int)
 {
@@ -184,7 +196,7 @@ int main(int argc, char* argv[])
     type = root.get<std::string>("global.core:datatype", "");
     stream_id = root.get<uint32_t>("global.vrt:stream_id", 0);
     cal_time  = root.get<uint64_t>("global.vrt:cal_time", 0);
-    time_adjust  = root.get<int64_t>("global.vrt:time_adjust", 0);
+    time_adjust  = sigmf_timestamp_adjustment(root);
 
     for (auto& item : root.get_child("captures")) {
         freq = item.second.get<double>("core:frequency");
@@ -199,7 +211,7 @@ int main(int argc, char* argv[])
     printf("    Reference: %s\n", ref.c_str());
     printf("    Time calibration: %s\n", time_cal.c_str());
     printf("    Cal time: %llu\n", (long long unsigned int)cal_time);
-    printf("    Time adjust: %llu\n", (long long signed int)time_adjust);
+    printf("    Timestamp adjustment: %.12f s\n", (double)time_adjust / 1e12);
     printf("    Data type: %s\n", type.c_str());
     printf("    Stream ID: %u\n", stream_id);
 
@@ -262,7 +274,7 @@ int main(int argc, char* argv[])
         type2      = root2.get<std::string>("global.core:datatype", type);
         stream_id2 = root2.get<uint32_t>("global.vrt:stream_id", 2);
         cal_time2  = root2.get<uint64_t>("global.vrt:cal_time", 0);
-        time_adjust2  = root.get<int64_t>("global.vrt:time_adjust", 0);
+        time_adjust2  = sigmf_timestamp_adjustment(root2);
 
         for (auto& item : root2.get_child("captures")) {
             freq2           = item.second.get<double>("core:frequency", freq);
@@ -277,7 +289,7 @@ int main(int argc, char* argv[])
         printf("    Reference: %s\n", ref2.c_str());
         printf("    Time calibration: %s\n", time_cal2.c_str());
         printf("    Cal time: %llu\n", (long long unsigned int)cal_time2);
-        printf("    Time adjust: %llu\n", (long long signed int)time_adjust2);
+        printf("    Timestamp adjustment: %.12f s\n", (double)time_adjust2 / 1e12);
         printf("    Data type: %s\n", type2.c_str());
         printf("    Stream ID: %u\n", stream_id2);
 

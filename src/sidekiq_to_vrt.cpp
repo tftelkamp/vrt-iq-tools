@@ -16,7 +16,8 @@
 // PPS (--pps): the clock is set on a PPS edge and verified on the next one.
 // While streaming, the card latches the system and RF timestamps at every
 // edge; the offset of the stream timestamps at the last edge is reported in
-// the context packets (timestamp_adjustment). With --pps-track the timestamps
+// the context packets (timestamp_adjustment, negated: VITA 49.0 adds it to
+// the timestamps). With --pps-track the timestamps
 // themselves follow the PPS: every edge re-anchors them (sample at the edge =
 // that second) and the sample rate is corrected by the clock error measured
 // against the PPS, so they don't drift with the card's oscillator.
@@ -1428,11 +1429,12 @@ int main(int argc, char* argv[])
                 pc.if_context.has.timestamp_calibration_time = true;
                 pc.if_context.timestamp_calibration_time     = pps_calibration_second;
             }
-            // how far the stream timestamps were off at the last PPS edge
-            // (positive: ahead), like usrp_to_vrt
+            // Correction for how far the stream timestamps were ahead of the last PPS edge.
+            // VITA 49.0 (Rule 7.1.5.13-1) adds it to the timestamps, so it is the negative
+            // of that offset, as in usrp_to_vrt.
             if (have_timestamp_adjustment and pps_present) {
                 pc.if_context.has.timestamp_adjustment = true;
-                pc.if_context.timestamp_adjustment     = timestamp_adjustment_ps;
+                pc.if_context.timestamp_adjustment     = -timestamp_adjustment_ps;
             }
 
             pc.if_context.state_and_event_indicators.has.agc_or_mgc = true;
@@ -1562,7 +1564,7 @@ int main(int argc, char* argv[])
                 if (clock_ppm_valid)
                     std::cout << boost::format(", clock %+.3f ppm") % clock_ppm;
                 if (have_timestamp_adjustment)
-                    std::cout << boost::format(", ts adj %+.0f ns") % ((double)timestamp_adjustment_ps / 1e3);
+                    std::cout << boost::format(", ts offset %+.0f ns") % ((double)timestamp_adjustment_ps / 1e3);
             }
             std::cout << std::endl;
             last_update      = now;
