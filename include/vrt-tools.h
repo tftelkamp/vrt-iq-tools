@@ -22,6 +22,7 @@
 
 #include <boost/format.hpp>
 #include <chrono>
+#include <map>
 
 // VRT
 #include <vrt/vrt_init.h>
@@ -329,6 +330,17 @@ bool check_packet_count(int8_t counter, context_type* vrt_context) {
 // Channel number encoded in a stream ID bitmask (lowest set bit), or -1 for stream ID 0
 inline int vrt_stream_id_to_channel(uint32_t stream_id) {
     return stream_id ? __builtin_ctz(stream_id) : -1;
+}
+
+// Packet count for the next IF context packet of a stream. VITA 49.0 (Rule 7.1.1-11) counts the
+// context packets of each stream ID modulo 16, separately from its data packets. Streams that use
+// the same stream ID on different ZMQ sockets (--zmq-split) also pass the socket index.
+inline uint8_t vrt_next_context_count(uint32_t stream_id, uint32_t socket = 0) {
+    static std::map<uint64_t, uint8_t> counts;
+    uint8_t& count  = counts[(uint64_t)socket << 32 | stream_id];
+    uint8_t current = count;
+    count           = (count + 1) % 16;
+    return current;
 }
 
 void vrt_print_context(context_type* vrt_context) {

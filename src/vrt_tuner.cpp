@@ -417,6 +417,7 @@ int main(int argc, char* argv[])
             pc.if_context.timestamp_calibration_time = vrt_context.timestamp_calibration_time;
 
 
+            pc.header.packet_count = vrt_next_context_count(pc.fields.stream_id);
             int32_t rv = vrt_write_packet(&pc, tx_buffer, VRT_DATA_PACKET_SIZE, true);
             if (rv < 0) {
                 fprintf(stderr, "Failed to write packet: %s\n", vrt_string_error(rv));

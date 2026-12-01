@@ -1606,6 +1606,7 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                     pc.if_context.has.timestamp_adjustment = false;
                 }
 
+                pc.header.packet_count = vrt_next_context_count(pc.fields.stream_id, split ? ch : 0);
                 int32_t rv = vrt_write_packet(&pc, buffer, VRT_DATA_PACKET_SIZE, true);
                 if (rv < 0) {
                     fprintf(stderr, "Failed to write packet: %s\n", vrt_string_error(rv));

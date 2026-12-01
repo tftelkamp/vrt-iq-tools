@@ -499,6 +499,7 @@ int main(int argc, char* argv[])
                 pc.if_context.timestamp_adjustment     = time_adjust;
             }
 
+            pc.header.packet_count = vrt_next_context_count(pc.fields.stream_id);
             int32_t rv = vrt_write_packet(&pc, buffer, VRT_DATA_PACKET_SIZE, true);
             if (rv < 0) {
                 fprintf(stderr, "Failed to write packet: %s\n", vrt_string_error(rv));
@@ -538,6 +539,7 @@ int main(int argc, char* argv[])
                     pc2.if_context.timestamp_adjustment     = time_adjust2;
                 }
 
+                pc2.header.packet_count = vrt_next_context_count(pc2.fields.stream_id);
                 rv = vrt_write_packet(&pc2, buffer, VRT_DATA_PACKET_SIZE, true);
                 if (rv < 0) {
                     fprintf(stderr, "Failed to write packet: %s\n", vrt_string_error(rv));

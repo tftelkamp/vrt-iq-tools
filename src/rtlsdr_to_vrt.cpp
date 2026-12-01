@@ -398,6 +398,7 @@ int main(int argc, char* argv[])
 
                 pc.if_context.state_and_event_indicators.calibrated_time = false;
 
+                pc.header.packet_count = vrt_next_context_count(pc.fields.stream_id);
                 int32_t rv = vrt_write_packet(&pc, buffer, SIZE, true);
                 if (rv < 0) {
                     fprintf(stderr, "Failed to write packet: %s\n", vrt_string_error(rv));

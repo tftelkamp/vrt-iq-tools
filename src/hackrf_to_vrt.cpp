@@ -718,6 +718,7 @@ int main(int argc, char** argv)
 
 					pc.if_context.context_field_change_indicator = context_changed;
 
+					pc.header.packet_count = vrt_next_context_count(pc.fields.stream_id);
 					int32_t rv = vrt_write_packet(&pc, buffer, SIZE, true);
 					if (rv < 0) {
 						fprintf(stderr, "Failed to write context packet: %s\n", vrt_string_error(rv));

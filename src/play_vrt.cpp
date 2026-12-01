@@ -440,6 +440,7 @@ int main(int argc, char* argv[])
         // 0x1 start of transmission, 0x2 end of transmission
         pc.if_context.state_and_event_indicators.user_defined = user_defined;
 
+        pc.header.packet_count = vrt_next_context_count(pc.fields.stream_id);
         int32_t rv = vrt_write_packet(&pc, buffer, VRT_DATA_PACKET_SIZE, true);
         if (rv < 0) {
             fprintf(stderr, "Failed to write packet: %s\n", vrt_string_error(rv));
