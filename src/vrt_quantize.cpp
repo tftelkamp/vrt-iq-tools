@@ -167,15 +167,15 @@ static int rewrite_payload_format(const uint32_t* in,
         return -1;
     }
 
-    /* One item packing field holds a complex sample, one data item a single
-     * component. Unlike context_type, these are the raw Vita49 fields, which
-     * hold one less than the actual size. */
+    /* An item packing field holds one data item, a single I or Q component
+     * (VITA 49.0 Rule 6.1.6.1-2). Unlike context_type, these are the raw Vita49
+     * fields, which hold one less than the actual size. */
     c.has.data_packet_payload_format                     = true;
     c.data_packet_payload_format.packing_method          = VRT_PM_LINK_EFFICIENT;
     c.data_packet_payload_format.real_or_complex         = VRT_ROC_COMPLEX_CARTESIAN;
     c.data_packet_payload_format.data_item_format        = VRT_DIF_SIGNED_FIXED_POINT;
     c.data_packet_payload_format.sample_component_repeat = false;
-    c.data_packet_payload_format.item_packing_field_size = (uint8_t)(2 * bits - 1);
+    c.data_packet_payload_format.item_packing_field_size = (uint8_t)(bits - 1);
     c.data_packet_payload_format.data_item_size          = (uint8_t)(bits - 1);
 
     struct vrt_packet pc;

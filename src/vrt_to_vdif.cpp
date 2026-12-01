@@ -665,10 +665,10 @@ int main(int argc, char* argv[])
                 sample_rate     = vrt_context.sample_rate;
 
                 if (vrt_context.has_payload_format and
-                    vrt_context.item_packing_field_size != bits_per_sample) {
-                    std::cerr << "# Error: the payload packs samples in "
+                    vrt_context.item_packing_field_size != bits) {
+                    std::cerr << "# Error: the payload packs components in "
                               << (unsigned)vrt_context.item_packing_field_size
-                              << " bits instead of " << bits_per_sample
+                              << " bits instead of " << bits
                               << ", padded payloads are not supported." << std::endl;
                     fatal = true;
                     break;

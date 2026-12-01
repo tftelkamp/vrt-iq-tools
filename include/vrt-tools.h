@@ -311,7 +311,7 @@ void init_context(context_type* context) {
     context->timestamp_adjustment = 0;
     context->has_payload_format = false;
     context->data_item_size = 16;
-    context->item_packing_field_size = 32;
+    context->item_packing_field_size = 16;
 }
 
 bool check_packet_count(int8_t counter, context_type* vrt_context) {
@@ -556,7 +556,7 @@ void vrt_init_context_packet(struct vrt_packet* pc) {
     pc->if_context.data_packet_payload_format.real_or_complex = VRT_ROC_COMPLEX_CARTESIAN;
     pc->if_context.data_packet_payload_format.data_item_format = VRT_DIF_SIGNED_FIXED_POINT;
     pc->if_context.data_packet_payload_format.sample_component_repeat = false;
-    pc->if_context.data_packet_payload_format.item_packing_field_size = 31;
+    pc->if_context.data_packet_payload_format.item_packing_field_size = 15; // one I or Q component per field, as VITA 49.0 defines it
     pc->if_context.data_packet_payload_format.data_item_size = 15;
 
     pc->header.tsm                 = VRT_TSM_COARSE;
