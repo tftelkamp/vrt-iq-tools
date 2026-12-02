@@ -23,3 +23,7 @@ sigmf_to_vrt
 # Build files and caches
 build/*
 CMakeFiles/*
+
+# Python bytecode
+__pycache__/
+*.pyc
