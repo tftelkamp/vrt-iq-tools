@@ -28,7 +28,7 @@ import zmq
 from argparse import ArgumentParser
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from antennas import ANTENNA_TABLE, get_mount, axis_offset_path, print_mounts
+from antennas import ANTENNA_TABLE, SPEED_OF_LIGHT, get_mount, axis_offset_path, print_mounts
 
 def azel_to_itrs(name, az, el):
 	"""ITRS unit vector for an azimuth (from north, through east) and elevation at an antenna."""
@@ -169,8 +169,19 @@ while True:
 		d2 = 1000*azlsta[0]
 		azlsta2 = azlsta
 
-		baseline_projected_w = d2 - d1
-		baseline_projected_w_dot = v2 - v1
+		# Retarded baseline: data are time tagged at antenna 1, and the
+		# wavefront received there at et reaches antenna 2 at et + tau, with
+		# tau = (d2(et + tau) - d1(et))/c. The CN+S ranges are light time
+		# corrected for the given reception epoch, so evaluating antenna 2 at
+		# et + tau0 is enough: the remaining error is (v2/c)^2 * tau.
+		tau0 = (d2 - d1)/SPEED_OF_LIGHT
+		[azlsta2_ret, lt] = spiceypy.azlcpo("ELLIPSOID", object_name, et + tau0, "CN+S", False, True, obs2, "EARTH", "ITRF93")
+		d2_ret = 1000*azlsta2_ret[0]
+		v2_ret = 1000*azlsta2_ret[3]
+		retarded = d2_ret - d2
+
+		baseline_projected_w = d2_ret - d1
+		baseline_projected_w_dot = v2_ret*(1.0 + (v2 - v1)/SPEED_OF_LIGHT) - v1
 
 		# The delay model includes the antenna axis offsets, so w is the
 		# delta range plus the axis offset term; its rate from +-1 s.
@@ -198,6 +209,7 @@ while True:
 			baseline_projected_v
 		)
 
+		print("Retarded baseline term [m]: {0:.6f}".format(retarded))
 		print("Axis offset term [m]: {0:.6f}".format(axis_offset))
 		print("Responding:",to_send)
 

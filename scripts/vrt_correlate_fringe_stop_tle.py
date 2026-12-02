@@ -32,8 +32,33 @@ import zmq
 from argparse import ArgumentParser
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from antennas import ANTENNA_TABLE, get_mount, axis_offset_path, print_mounts
+from antennas import ANTENNA_TABLE, SPEED_OF_LIGHT, get_mount, axis_offset_path, print_mounts
 from skyfield.framelib import itrs
+
+def wavefront_w(t1):
+	"""Delta range (m) of the wavefront that reaches antenna 1 at Skyfield
+	time t1, computed in GCRS.
+
+	The emission epoch follows from the light time to antenna 1, and the
+	wavefront reaches antenna 2 at t1 + tau, after antenna 2 has moved with
+	the Earth's rotation (retarded baseline). Returns (w, w with antenna 2
+	kept at t1, w from geometric ranges at t1 without light time).
+	"""
+	r1 = site1.at(t1).position.m
+	light_time = 0.0
+	for _ in range(3):
+		x_emit = source_sat.at(t1 - light_time/86400.0).position.m
+		rho1 = np.linalg.norm(x_emit - r1)
+		light_time = rho1/SPEED_OF_LIGHT
+	r2 = site2.at(t1).position.m
+	w_antenna2_fixed = np.linalg.norm(x_emit - r2) - rho1
+	x_now = source_sat.at(t1).position.m
+	w_geometric = np.linalg.norm(x_now - r2) - np.linalg.norm(x_now - r1)
+	tau = w_antenna2_fixed/SPEED_OF_LIGHT
+	for _ in range(2):
+		rho2 = np.linalg.norm(x_emit - site2.at(t1 + tau/86400.0).position.m)
+		tau = (rho2 - rho1)/SPEED_OF_LIGHT
+	return rho2 - rho1, w_antenna2_fixed, w_geometric
 
 def axis_offset_delta(t):
 	"""Axis offset contribution to w (m) at Skyfield time t: extra path at
@@ -158,17 +183,15 @@ while True:
 		
 		skyfield_ts = ts.from_astropy(fringe_time)
 
-		state1 = (source_sat - site1).at(skyfield_ts).frame_latlon_and_rates(site1)
-		state2 = (source_sat - site2).at(skyfield_ts).frame_latlon_and_rates(site2)
-
-		range_site1 = state1[-4].m
-		range_site2 = state2[-4].m
-
-		v_site1 = state1[-1].m_per_s
-		v_site2 = state2[-1].m_per_s
-
-		baseline_projected_w = range_site2 - range_site1
-		baseline_projected_w_dot = v_site2 - v_site1
+		# Delta range of the wavefront received at antenna 1 at this time,
+		# with light time and retarded baseline; the rate from +-0.01 s, as
+		# +-1 s is too coarse for a satellite pass.
+		baseline_projected_w, w_antenna2_fixed, w_geometric = wavefront_w(skyfield_ts)
+		retarded = baseline_projected_w - w_antenna2_fixed
+		light_time = w_antenna2_fixed - w_geometric
+		dt = 0.01
+		baseline_projected_w_dot = (wavefront_w(skyfield_ts + dt/86400.0)[0] -
+			wavefront_w(skyfield_ts - dt/86400.0)[0])/(2.0*dt)
 
 		# The delay model includes the antenna axis offsets, so w is the
 		# delta range plus the axis offset term; its rate from +-1 s.
@@ -193,6 +216,8 @@ while True:
 			baseline_projected_v
 		)
 
+		print("Light time term [m]: {0:.6f}".format(light_time))
+		print("Retarded baseline term [m]: {0:.6f}".format(retarded))
 		print("Axis offset term [m]: {0:.6f}".format(axis_offset))
 		print("Responding:",to_send)
 

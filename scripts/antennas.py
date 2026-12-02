@@ -9,6 +9,9 @@ import numpy as np
 from astropy.coordinates import EarthLocation
 import astropy.units as u
 
+SPEED_OF_LIGHT = 299792458.0     # m/s
+EARTH_ROTATION_RATE = 7.292115e-5  # rad/s, nominal (IERS)
+
 ANTENNA_TABLE = {
     'dwingeloo': EarthLocation(lat=52.81213723180477, lon=6.396346463227839, height=70.26, ellipsoid="WGS84"),
     'stockert': EarthLocation(lat=50.56945422716262, lon=6.722011580738229, height=503.6, ellipsoid="WGS84"),
@@ -90,6 +93,12 @@ def axis_offset_path(name, s_itrs):
     s = np.asarray(s_itrs, dtype=float)
     sa = np.dot(s, axis)/np.linalg.norm(s)
     return -offset*np.sqrt(max(0.0, 1.0 - sa*sa))
+
+
+def rotation_velocity(name):
+    """Velocity (m/s, ITRS axes) of an antenna from the Earth's rotation."""
+    xyz = ANTENNA_TABLE[name].get_itrs().cartesian.xyz.to_value(u.m)
+    return np.cross([0.0, 0.0, EARTH_ROTATION_RATE], xyz)
 
 
 def print_mounts(*names):

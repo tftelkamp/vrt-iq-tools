@@ -21,11 +21,23 @@ import zmq
 from argparse import ArgumentParser
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from antennas import ANTENNA_TABLE, axis_offset_path, print_mounts
+from antennas import ANTENNA_TABLE, SPEED_OF_LIGHT, axis_offset_path, print_mounts, rotation_velocity
 
 def axis_offset_delta(s_itrs):
 	"""Axis offset contribution to w (m): extra path at antenna 2 minus antenna 1."""
 	return axis_offset_path(ant2_name, s_itrs) - axis_offset_path(ant1_name, s_itrs)
+
+def delay_terms(s_itrs):
+	"""Contributions to w (m) for source direction s_itrs: (geometric,
+	retarded baseline, axis offset).
+
+	Data are time tagged at antenna 1, and antenna 2 moves with the Earth's
+	rotation while the wavefront crosses the baseline, so the delay is the
+	geometric one divided by (1 + s.v2/c).
+	"""
+	w_geo = float(np.dot(s_itrs, baseline_m))
+	retarded = w_geo/(1.0 + np.dot(s_itrs, ant2_velocity)/SPEED_OF_LIGHT) - w_geo
+	return w_geo, retarded, axis_offset_delta(s_itrs)
 
 parser = ArgumentParser(description="Fringe stopper for vrt_correlate")
 parser.add_argument('-l', '--list', action='store_true', help='List all available antennas')
@@ -106,6 +118,8 @@ while True:
 		north = SkyCoord(ra = north_radec[0]*u.deg, dec = north_radec[1]*u.deg)
 
 		baseline_itrs = baseline.get_itrs().cartesian.xyz
+		baseline_m = baseline_itrs.to_value(u.m)
+		ant2_velocity = rotation_velocity(ant2_name)
 
 		print_mounts(ant1_name, ant2_name)
 
@@ -134,12 +148,12 @@ while True:
 		source_itrs_min1sec = source.transform_to(ITRS(obstime = Time(fringe_time)-1*u.s)).cartesian.xyz
 		source_itrs_plus1sec = source.transform_to(ITRS(obstime = Time(fringe_time)+1*u.s)).cartesian.xyz
 
-		# The delay model includes the antenna axis offsets, so w is the
-		# geometric delta range plus the axis offset term.
-		axis_offset = axis_offset_delta(source_itrs.xyz.value)
-		baseline_projected_w = source_itrs.xyz.T.dot(baseline_itrs).value + axis_offset
-		baseline_projected_w_min1sec = source_itrs_min1sec.T.dot(baseline_itrs).value + axis_offset_delta(source_itrs_min1sec.value)
-		baseline_projected_w_plus1sec = source_itrs_plus1sec.T.dot(baseline_itrs).value + axis_offset_delta(source_itrs_plus1sec.value)
+		# w is the full delay model as a path length: the geometric delta
+		# range plus the retarded baseline and axis offset terms.
+		w_geo, retarded, axis_offset = delay_terms(source_itrs.xyz.value)
+		baseline_projected_w = w_geo + retarded + axis_offset
+		baseline_projected_w_min1sec = sum(delay_terms(source_itrs_min1sec.value))
+		baseline_projected_w_plus1sec = sum(delay_terms(source_itrs_plus1sec.value))
 		baseline_projected_w_dot = (baseline_projected_w_plus1sec - baseline_projected_w_min1sec)/2.0
 
 		baseline_projected_v = north_itrs.xyz.T.dot(baseline_itrs).value
@@ -155,6 +169,7 @@ while True:
 			baseline_projected_v
 		)
 
+		print("Retarded baseline term [m]: {0:.6f}".format(retarded))
 		print("Axis offset term [m]: {0:.6f}".format(axis_offset))
 		print("Responding:",to_send)
 
