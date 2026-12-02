@@ -32,7 +32,15 @@ import zmq
 from argparse import ArgumentParser
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from antennas import ANTENNA_TABLE
+from antennas import ANTENNA_TABLE, get_mount, axis_offset_path, print_mounts
+from skyfield.framelib import itrs
+
+def axis_offset_delta(t):
+	"""Axis offset contribution to w (m) at Skyfield time t: extra path at
+	antenna 2 minus antenna 1, from the direction to the satellite at each."""
+	s1 = (source_sat - site1).at(t).frame_xyz(itrs).m
+	s2 = (source_sat - site2).at(t).frame_xyz(itrs).m
+	return axis_offset_path(ant2_name, s2) - axis_offset_path(ant1_name, s1)
 
 parser = ArgumentParser(description="Fringe stopper for vrt_correlate")
 parser.add_argument('-l', '--list', action='store_true', help='List all available antennas')
@@ -125,6 +133,9 @@ while True:
 
 		source_sat = sats[0]
 
+		print_mounts(ant1_name, ant2_name)
+		have_axis_offsets = get_mount(ant1_name)[1] != 0.0 or get_mount(ant2_name)[1] != 0.0
+
 		initialized = True;
 
 	elif (type == 1):
@@ -159,6 +170,16 @@ while True:
 		baseline_projected_w = range_site2 - range_site1
 		baseline_projected_w_dot = v_site2 - v_site1
 
+		# The delay model includes the antenna axis offsets, so w is the
+		# delta range plus the axis offset term; its rate from +-1 s.
+		axis_offset = 0.0
+		if have_axis_offsets:
+			axis_offset = axis_offset_delta(skyfield_ts)
+			axis_offset_min1sec = axis_offset_delta(ts.from_astropy(fringe_time - 1*u.s))
+			axis_offset_plus1sec = axis_offset_delta(ts.from_astropy(fringe_time + 1*u.s))
+			baseline_projected_w += axis_offset
+			baseline_projected_w_dot += (axis_offset_plus1sec - axis_offset_min1sec)/2.0
+
 		baseline_projected_v = 0; #north_itrs.xyz.T.dot(baseline_itrs).value
 		baseline_projected_u = 0; #east_itrs.xyz.T.dot(baseline_itrs).value
 
@@ -172,6 +193,7 @@ while True:
 			baseline_projected_v
 		)
 
+		print("Axis offset term [m]: {0:.6f}".format(axis_offset))
 		print("Responding:",to_send)
 
 		socket.send_multipart([identity, to_send.encode()])

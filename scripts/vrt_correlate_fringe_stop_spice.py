@@ -28,7 +28,22 @@ import zmq
 from argparse import ArgumentParser
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from antennas import ANTENNA_TABLE
+from antennas import ANTENNA_TABLE, get_mount, axis_offset_path, print_mounts
+
+def azel_to_itrs(name, az, el):
+	"""ITRS unit vector for an azimuth (from north, through east) and elevation at an antenna."""
+	loc = ANTENNA_TABLE[name]
+	lat, lon = loc.lat.rad, loc.lon.rad
+	east = np.array([-np.sin(lon), np.cos(lon), 0.0])
+	north = np.array([-np.sin(lat)*np.cos(lon), -np.sin(lat)*np.sin(lon), np.cos(lat)])
+	up = np.array([np.cos(lat)*np.cos(lon), np.cos(lat)*np.sin(lon), np.sin(lat)])
+	return np.cos(el)*np.sin(az)*east + np.cos(el)*np.cos(az)*north + np.sin(el)*up
+
+def axis_offset_delta(azlsta1, azlsta2):
+	"""Axis offset contribution to w (m): extra path at antenna 2 minus antenna 1,
+	from the azlcpo states of the target seen from each antenna."""
+	return (axis_offset_path(ant2_name, azel_to_itrs(ant2_name, azlsta2[1], azlsta2[2])) -
+		axis_offset_path(ant1_name, azel_to_itrs(ant1_name, azlsta1[1], azlsta1[2])))
 
 parser = ArgumentParser(description="Fringe stopper for vrt_correlate")
 parser.add_argument('-l', '--list', action='store_true', help='List all available antennas')
@@ -111,6 +126,9 @@ while True:
 		obs1 = spiceypy.georec(earth_loc1.lon.rad, earth_loc1.lat.rad, earth_loc1.height.value/1000, radii[0], flattening)
 		obs2 = spiceypy.georec(earth_loc2.lon.rad, earth_loc2.lat.rad, earth_loc2.height.value/1000, radii[0], flattening)
 
+		print_mounts(ant1_name, ant2_name)
+		have_axis_offsets = get_mount(ant1_name)[1] != 0.0 or get_mount(ant2_name)[1] != 0.0
+
 		initialized = True;
 
 	elif (type == 1):
@@ -143,14 +161,29 @@ while True:
 		# [state, lt] = spiceypy.spkcpo(object_name, et, "J2000", "OBSERVER", "CN+S", obs1, "EARTH", "ITRF93")
 		v1 = 1000*azlsta[3]
 		d1 = 1000*azlsta[0]
+		azlsta1 = azlsta
 
 		[azlsta,lt] = spiceypy.azlcpo("ELLIPSOID", object_name, et, "CN+S", False, True, obs2, "EARTH", "ITRF93")
 		# [state, lt] = spiceypy.spkcpo(object_name, et, "J2000", "OBSERVER", "CN+S", obs2, "EARTH", "ITRF93")
 		v2 = 1000*azlsta[3]
 		d2 = 1000*azlsta[0]
+		azlsta2 = azlsta
 
 		baseline_projected_w = d2 - d1
 		baseline_projected_w_dot = v2 - v1
+
+		# The delay model includes the antenna axis offsets, so w is the
+		# delta range plus the axis offset term; its rate from +-1 s.
+		axis_offset = 0.0
+		if have_axis_offsets:
+			axis_offset = axis_offset_delta(azlsta1, azlsta2)
+			axis_offset_dt = []
+			for dt in (-1.0, 1.0):
+				[azlsta1_dt, lt] = spiceypy.azlcpo("ELLIPSOID", object_name, et+dt, "CN+S", False, True, obs1, "EARTH", "ITRF93")
+				[azlsta2_dt, lt] = spiceypy.azlcpo("ELLIPSOID", object_name, et+dt, "CN+S", False, True, obs2, "EARTH", "ITRF93")
+				axis_offset_dt.append(axis_offset_delta(azlsta1_dt, azlsta2_dt))
+			baseline_projected_w += axis_offset
+			baseline_projected_w_dot += (axis_offset_dt[1] - axis_offset_dt[0])/2.0
 
 		baseline_projected_v = 0
 		baseline_projected_u = 0
@@ -165,6 +198,7 @@ while True:
 			baseline_projected_v
 		)
 
+		print("Axis offset term [m]: {0:.6f}".format(axis_offset))
 		print("Responding:",to_send)
 
 		socket.send_multipart([identity, to_send.encode()])

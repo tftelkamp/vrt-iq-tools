@@ -4,6 +4,8 @@
 #
 # SPDX-License-Identifier: MIT
 
+import numpy as np
+
 from astropy.coordinates import EarthLocation
 import astropy.units as u
 
@@ -45,8 +47,14 @@ ANTENNA_TABLE = {
 #               estimated correction 0.02 +- 0.02 m. Measured on antenna 7;
 #               all WSRT dishes share the same mechanical design.
 #   dwingeloo:  1.90 m, value provided by the project
+#   stockert:   3.4 +- 0.2 m, measured on the 1958 cross-section drawing
+#               (Mezger, Telefunken-Zeitung 122, Bild 7), scaled by the 25 m
+#               reflector and checked against the 2.4 m main bearing
+#   debilt:     0.187 m, value provided by the project
 ANTENNA_MOUNT = {
     'dwingeloo': ('altaz', 1.90),
+    'debilt': ('altaz', 0.187),
+    'stockert': ('altaz', 3.4),
     'effelsberg': ('altaz', 0.0103),
     'wsrt_rt2': ('equatorial', 4.95),
 }
@@ -55,3 +63,40 @@ ANTENNA_MOUNT = {
 def get_mount(name):
     """Return (mount type, axis offset in m) for an antenna, (None, 0.0) if unknown."""
     return ANTENNA_MOUNT.get(name, (None, 0.0))
+
+
+def axis_offset_path(name, s_itrs):
+    """Extra signal path (m) at an antenna from its axis offset.
+
+    s_itrs is the direction from the antenna to the source in ITRS. The
+    signal is received on the moving axis, which sits L from the fixed axis
+    toward the source, so it arrives earlier than at the antenna position
+    (the reference point on the fixed axis): the path is
+    -L*sqrt(1 - (s.a)^2), with a the fixed axis, i.e. -L*cos(el) for an
+    'altaz' and -L*cos(dec) for an 'equatorial' mount. 0 for antennas
+    without a known offset.
+    """
+    mount, offset = get_mount(name)
+    if offset == 0.0:
+        return 0.0
+    if mount == 'altaz':
+        loc = ANTENNA_TABLE[name]
+        lat, lon = loc.lat.rad, loc.lon.rad
+        axis = np.array([np.cos(lat)*np.cos(lon), np.cos(lat)*np.sin(lon), np.sin(lat)])
+    elif mount == 'equatorial':
+        axis = np.array([0.0, 0.0, 1.0])
+    else:
+        raise ValueError(f"unknown mount type '{mount}' for antenna '{name}'")
+    s = np.asarray(s_itrs, dtype=float)
+    sa = np.dot(s, axis)/np.linalg.norm(s)
+    return -offset*np.sqrt(max(0.0, 1.0 - sa*sa))
+
+
+def print_mounts(*names):
+    """Print the mount and axis offset used in the delay model per antenna."""
+    for name in names:
+        mount, offset = get_mount(name)
+        if offset == 0.0:
+            print(f"Axis offset {name}: none")
+        else:
+            print(f"Axis offset {name}: {mount}, {offset:.4f} m")

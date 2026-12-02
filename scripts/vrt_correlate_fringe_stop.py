@@ -21,7 +21,11 @@ import zmq
 from argparse import ArgumentParser
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from antennas import ANTENNA_TABLE
+from antennas import ANTENNA_TABLE, axis_offset_path, print_mounts
+
+def axis_offset_delta(s_itrs):
+	"""Axis offset contribution to w (m): extra path at antenna 2 minus antenna 1."""
+	return axis_offset_path(ant2_name, s_itrs) - axis_offset_path(ant1_name, s_itrs)
 
 parser = ArgumentParser(description="Fringe stopper for vrt_correlate")
 parser.add_argument('-l', '--list', action='store_true', help='List all available antennas')
@@ -103,6 +107,8 @@ while True:
 
 		baseline_itrs = baseline.get_itrs().cartesian.xyz
 
+		print_mounts(ant1_name, ant2_name)
+
 		initialized = True;
 
 	elif (type == 1):
@@ -125,9 +131,15 @@ while True:
 		north_itrs = north.transform_to(ITRS(obstime = Time(fringe_time))).cartesian
 		east_itrs = north_itrs.cross(source_itrs)
 
-		baseline_projected_w = source_itrs.xyz.T.dot(baseline_itrs).value
-		baseline_projected_w_min1sec = source.transform_to(ITRS(obstime = Time(fringe_time)-1*u.s)).cartesian.xyz.T.dot(baseline_itrs).value
-		baseline_projected_w_plus1sec = source.transform_to(ITRS(obstime = Time(fringe_time)+1*u.s)).cartesian.xyz.T.dot(baseline_itrs).value
+		source_itrs_min1sec = source.transform_to(ITRS(obstime = Time(fringe_time)-1*u.s)).cartesian.xyz
+		source_itrs_plus1sec = source.transform_to(ITRS(obstime = Time(fringe_time)+1*u.s)).cartesian.xyz
+
+		# The delay model includes the antenna axis offsets, so w is the
+		# geometric delta range plus the axis offset term.
+		axis_offset = axis_offset_delta(source_itrs.xyz.value)
+		baseline_projected_w = source_itrs.xyz.T.dot(baseline_itrs).value + axis_offset
+		baseline_projected_w_min1sec = source_itrs_min1sec.T.dot(baseline_itrs).value + axis_offset_delta(source_itrs_min1sec.value)
+		baseline_projected_w_plus1sec = source_itrs_plus1sec.T.dot(baseline_itrs).value + axis_offset_delta(source_itrs_plus1sec.value)
 		baseline_projected_w_dot = (baseline_projected_w_plus1sec - baseline_projected_w_min1sec)/2.0
 
 		baseline_projected_v = north_itrs.xyz.T.dot(baseline_itrs).value
@@ -143,6 +155,7 @@ while True:
 			baseline_projected_v
 		)
 
+		print("Axis offset term [m]: {0:.6f}".format(axis_offset))
 		print("Responding:",to_send)
 
 		socket.send_multipart([identity, to_send.encode()])
