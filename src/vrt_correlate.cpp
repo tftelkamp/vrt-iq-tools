@@ -104,6 +104,14 @@ int main(int argc, char* argv[])
     // site: the fractional RF frequency of the VRT stream, or --f1/--f2
     double freq_offset_1 = 0;
     double freq_offset_2 = 0;
+    // time of the first sample of site 1 minus that of site 2 in packets that
+    // are correlated together (s): the streams are paired by sample index,
+    // so a difference in start time is a delay. It shifts the samples only:
+    // when a recording started does not change the phase of its local
+    // oscillator, so it gets no RF phase.
+    double start_offset = 0;
+    bool start_offset_known = false;
+    uint64_t start_offset_warnings = 0;
 
     double range_u = 0;
     double range_v = 0;
@@ -301,6 +309,16 @@ int main(int argc, char* argv[])
     // refer to station 1, and the two streams do not have to share a timestamp
     int64_t ch0_integer_seconds_timestamp = 0;
     int64_t ch0_fractional_seconds_timestamp = 0;
+    bool ch0_timestamp_seen = false;
+
+    // Time of the most recent station 1 packet minus that of this station 2
+    // packet (s): packets are paired in the order they arrive.
+    auto packet_start_offset = [&](const packet_type& p) {
+        const int64_t diff_ps =
+            (ch0_integer_seconds_timestamp - (int64_t)p.integer_seconds_timestamp) * 1000000000000LL +
+            (ch0_fractional_seconds_timestamp - (int64_t)p.fractional_seconds_timestamp);
+        return (double)diff_ps/1e12;
+    };
 
     while (not stop_signal_called
            and (num_requested_samples > num_total_samps or num_requested_samples == 0) ) {
@@ -337,7 +355,7 @@ int main(int argc, char* argv[])
                 }
 
                 // for next FFT
-                current_delay_samples = (double)vrt_context[0].sample_rate*(current_delta_range/c + cable_delay + clock_delay);
+                current_delay_samples = (double)vrt_context[0].sample_rate*(current_delta_range/c + cable_delay + clock_delay + start_offset);
                 current_sample_delay = (int32_t)floor(current_delay_samples+0.5);
                 fractional_delay = current_delay_samples - (double)current_sample_delay;
             }
@@ -374,7 +392,20 @@ int main(int argc, char* argv[])
             dt_process(buffer, sizeof(buffer), &vrt_packet, &dt_ext_context);
         }
 
-        if (not start_rx and (contexts_received == 0x3)) {
+        // Before correlating, measure the start offset between the streams
+        // from a station 2 packet and the station 1 packet before it.
+        if (not start_rx and vrt_packet.data) {
+            if (ch == 0) {
+                ch0_integer_seconds_timestamp    = (int64_t)vrt_packet.integer_seconds_timestamp;
+                ch0_fractional_seconds_timestamp = (int64_t)vrt_packet.fractional_seconds_timestamp;
+                ch0_timestamp_seen = true;
+            } else if (ch0_timestamp_seen) {
+                start_offset = packet_start_offset(vrt_packet);
+                start_offset_known = true;
+            }
+        }
+
+        if (not start_rx and (contexts_received == 0x3) and start_offset_known) {
 
             // The correlator reads payloads as ci16.
             for (size_t c = 0; c < channel_nums.size(); c++) {
@@ -405,7 +436,16 @@ int main(int argc, char* argv[])
             for (size_t ch=0; ch < channel_nums.size(); ch++)
                 signal[ch] = (std::complex<double>*) fftw_malloc(sizeof(std::complex<double>) * num_bins);
 
-            uint32_t buf_needed = VRT_SAMPLES_PER_PACKET * (buffer_depth + 1);
+            // The ring buffer also has to reach back over the start offset.
+            const double start_offset_samples = fabs(start_offset)*(double)vrt_context[0].sample_rate;
+            const double max_start_offset_samples = 64.0*1024*1024;
+            if (start_offset_samples > max_start_offset_samples) {
+                fprintf(stderr, "# Error: the streams start %.6f s apart, more than %.0f samples; "
+                                "align the recordings first (sigmf_to_vrt --start-time).\n",
+                        start_offset, max_start_offset_samples);
+                exit(1);
+            }
+            uint32_t buf_needed = VRT_SAMPLES_PER_PACKET * (buffer_depth + 1) + (uint32_t)ceil(start_offset_samples);
             buf_size = 1;
             while (buf_size < buf_needed) buf_size <<= 1;
             buf_mask = buf_size - 1;
@@ -479,6 +519,7 @@ int main(int argc, char* argv[])
                 printf("#    Integration Time [sec]: %.2f\n", (double)integrations*(double)num_bins/(double)vrt_context[0].sample_rate);
                 printf("#    Frequency offset site 1 [Hz]: %e%s\n", freq_offset_1, vm.count("f1") ? " (--f1)" : "");
                 printf("#    Frequency offset site 2 [Hz]: %e%s\n", freq_offset_2, vm.count("f2") ? " (--f2)" : "");
+                printf("#    Start offset [s]: %.12e\n", start_offset);
             } else {
                 uint32_t first_col = 5;
                 printf("# %%ECSV 1.0\n");
@@ -524,6 +565,7 @@ int main(int argc, char* argv[])
                 printf("#   - {delay_offset: %.6e}\n", cable_delay);
                 printf("#   - {frequency_offset_1: %.6e}\n", freq_offset_1);
                 printf("#   - {frequency_offset_2: %.6e}\n", freq_offset_2);
+                printf("#   - {start_offset: %.12e}\n", start_offset);
                 printf("#   - {mode: %s}\n", correlation ? "cross-correlation" : "cross-spectrum");
                 printf("#   - {bins: %u}\n", num_bins);
                 printf("#   - {col_first_bin: %u}\n", first_col);
@@ -566,7 +608,7 @@ int main(int argc, char* argv[])
             }
             printf("\n");
 
-            current_delay = (double)vrt_context[0].sample_rate*(current_delta_range/c+cable_delay);
+            current_delay = (double)vrt_context[0].sample_rate*(current_delta_range/c+cable_delay+start_offset);
             current_sample_delay = (int32_t)floor(current_delay+0.5);
             fractional_delay = current_delay - (double)current_sample_delay;
 
@@ -587,7 +629,8 @@ int main(int argc, char* argv[])
             zmq_msg_close(&msg);
         }
 
-        if (t0 == 0 and vrt_packet.data) {
+        // times refer to station 1
+        if (t0 == 0 and vrt_packet.data and ch == 0) {
             uint64_t seconds = vrt_packet.integer_seconds_timestamp;
             uint64_t frac_seconds = vrt_packet.fractional_seconds_timestamp;
             t0 = (double)seconds + (double)frac_seconds/1e12;
@@ -643,6 +686,19 @@ int main(int argc, char* argv[])
 
             if (ch==1) {
                 // both channels received (we assume they are in order)
+
+                // The start offset is kept fixed, so the phase does not jump;
+                // a change means lost or misordered packets or a re-anchored
+                // timestamp in one of the streams.
+                {
+                    const double offset_change = packet_start_offset(vrt_packet) - start_offset;
+                    if (fabs(offset_change)*(double)vrt_context[0].sample_rate > 0.5) {
+                        if (start_offset_warnings++ == 0)
+                            fprintf(stderr, "# Warning: the time difference between the streams changed by "
+                                            "%.9f s; keeping the start offset of %.9f s\n",
+                                    offset_change, start_offset);
+                    }
+                }
 
                 int32_t ch0_shift = 0;
                 int32_t ch1_shift = 0;
@@ -721,7 +777,7 @@ int main(int argc, char* argv[])
                         clock_delay = (-clock_offset_1 * (t-t0) + clock_offset_2 * (t-t0));       
 
                         current_delta_range = delta_range + delta_range_dot * (t-t_ephem);
-                        current_delay = current_delta_range/c + cable_delay + clock_delay;
+                        current_delay = current_delta_range/c + cable_delay + clock_delay + start_offset;
 
                         current_delay_samples = (double)vrt_context[0].sample_rate*(current_delay);
                         current_sample_delay = (int32_t)floor(current_delay_samples+0.5);
@@ -743,7 +799,8 @@ int main(int argc, char* argv[])
                         // of the clock offset term for f_k = c_k * rf_freq.
                         const double freq_phase = (freq_offset_1 - freq_offset_2)*(t - t0);
 
-                        std::complex<double> phase_correction = std::exp(complexi*-2.0*pi*( (double)vrt_context[0].rf_freq*current_delay - freq_phase + (double)phase_offset/360.0));
+                        // The start offset only shifts the samples (see start_offset)
+                        std::complex<double> phase_correction = std::exp(complexi*-2.0*pi*( (double)vrt_context[0].rf_freq*(current_delay - start_offset) - freq_phase + (double)phase_offset/360.0));
 
                         // correlate and integrate
                         // frac_corr is a linear phase ramp in fftshift bin order.

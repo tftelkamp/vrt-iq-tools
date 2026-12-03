@@ -386,6 +386,16 @@ int main(int argc, char* argv[])
 
     auto vrt_time = time_first_sample;
 
+    /* The second recording keeps its own start time: its packets are time
+     * stamped from it, so a receiver sees when its samples were taken. */
+    struct vrt_time_ps time_first_sample_2 = time_first_sample;
+    if (dual_chan and not vrt
+        and not vrt_parse_iso_datetime_ns(start_time_str2, &time_first_sample_2)) {
+        std::cerr << "Failed to parse core:datetime: " << start_time_str2 << std::endl;
+        exit(1);
+    }
+    auto vrt_time_2 = time_first_sample_2;
+
     if (start_at_timestamp) {
         if (vrt) {
             printf("--start-time is not supported with --vrt\n");
@@ -485,6 +495,7 @@ int main(int argc, char* argv[])
             const uint64_t first_sample = first_sample_offset + frame_count*samps_per_buff;
 
             vrt_time = vrt_time_add_samples(time_first_sample, first_sample, rate);
+            vrt_time_2 = vrt_time_add_samples(time_first_sample_2, first_sample, rate);
 
             // VITA 49.2
             /* Initialize to reasonable values */
@@ -533,8 +544,8 @@ int main(int argc, char* argv[])
                 vrt_init_packet(&pc2);
                 vrt_init_context_packet(&pc2);
 
-                pc2.fields.integer_seconds_timestamp    = vrt_time.seconds;
-                pc2.fields.fractional_seconds_timestamp = vrt_time.frac_ps;
+                pc2.fields.integer_seconds_timestamp    = vrt_time_2.seconds;
+                pc2.fields.fractional_seconds_timestamp = vrt_time_2.frac_ps;
 
                 pc2.fields.stream_id = 2;
 
@@ -593,6 +604,7 @@ int main(int argc, char* argv[])
             const uint64_t first_sample = first_sample_offset + frame_count*samps_per_buff;
 
             vrt_time = vrt_time_add_samples(time_first_sample, first_sample, rate);
+            vrt_time_2 = vrt_time_add_samples(time_first_sample_2, first_sample, rate);
 
             if (first_frame) {
                 std::cout << boost::format(
@@ -622,8 +634,8 @@ int main(int argc, char* argv[])
                     p.fields.stream_id = 2;
                     p.body = samples;
                     p.header.packet_count = (uint8_t)frame_count%16;
-                    p.fields.integer_seconds_timestamp = vrt_time.seconds;
-                    p.fields.fractional_seconds_timestamp = vrt_time.frac_ps;
+                    p.fields.integer_seconds_timestamp = vrt_time_2.seconds;
+                    p.fields.fractional_seconds_timestamp = vrt_time_2.frac_ps;
 
                     zmq_msg_t msg;
                     int rc = zmq_msg_init_size (&msg, VRT_DATA_PACKET_SIZE*4);
