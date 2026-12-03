@@ -510,6 +510,22 @@ int main(int argc, char* argv[])
 
             bin_size = (double)vrt_context[0].sample_rate/(double)num_bins;
 
+            // RF frequency (Hz) of cross spectrum column i: the spectra are
+            // written in FFT order, DC first, then the positive and after
+            // them the negative frequencies.
+            auto bin_frequency = [&](int32_t i) {
+                const int32_t k = (i < (int32_t)((num_bins + 1)/2)) ? i : i - (int32_t)num_bins;
+                return (double)vrt_context[0].rf_freq + (double)k*(double)vrt_context[0].sample_rate/(double)num_bins;
+            };
+
+            // Lag (s) of cross-correlation column i: the inverse FFT output is
+            // in the same order, lag 0 first, then the positive and after
+            // them the negative lags.
+            auto bin_lag = [&](int32_t i) {
+                const int32_t k = (i < (int32_t)((num_bins + 1)/2)) ? i : i - (int32_t)num_bins;
+                return (double)k/(double)vrt_context[0].sample_rate;
+            };
+
             if (!ecsv) {
                 printf("# Correlation parameters:\n");
                 printf("#    Mode: %s\n", correlation ? "cross-correlation" : "cross-spectrum");
@@ -582,11 +598,11 @@ int main(int argc, char* argv[])
 
                 if (correlation) {
                     for (int32_t i = 0; i < num_bins; ++i) {
-                        printf("# - {name: \'%.4e\', datatype: complex128}\n", (double)(i - (double)num_bins / 2)/(double)vrt_context[0].sample_rate);
+                        printf("# - {name: \'%.4e\', datatype: complex128}\n", bin_lag(i));
                     }
                 } else {
                     for (int32_t i = 0; i < num_bins; ++i) {
-                        printf("# - {name: \'%.0f\', datatype: complex128}\n", (double)((double)vrt_context[0].rf_freq + (i*bin_size - vrt_context[0].sample_rate/2)));
+                        printf("# - {name: \'%.0f\', datatype: complex128}\n", bin_frequency(i));
                     }
                 }
                 printf("# schema: astropy-2.0\n");
@@ -599,11 +615,11 @@ int main(int argc, char* argv[])
 
             if (correlation) {
                 for (int32_t i = 0; i < num_bins; i++) {
-                        printf(", %.4e", (double)(i - (double)num_bins / 2)/(double)vrt_context[0].sample_rate);
+                        printf(", %.4e", bin_lag(i));
                 }
             } else {
                 for (int32_t i = 0; i < num_bins; ++i) {
-                            printf(", %.0f", (double)((double)vrt_context[0].rf_freq + (i*bin_size - vrt_context[0].sample_rate/2)));
+                            printf(", %.0f", bin_frequency(i));
                 }
             }
             printf("\n");
@@ -803,7 +819,8 @@ int main(int argc, char* argv[])
                         std::complex<double> phase_correction = std::exp(complexi*-2.0*pi*( (double)vrt_context[0].rf_freq*(current_delay - start_offset) - freq_phase + (double)phase_offset/360.0));
 
                         // correlate and integrate
-                        // frac_corr is a linear phase ramp in fftshift bin order.
+                        // frac_corr is a linear phase ramp over the bin frequencies, which
+                        // are in FFT order (DC first, negative frequencies from i=N/2).
                         // Split at the wrap point (i=N/2) so each half is a pure geometric
                         // sequence: no branches inside either loop, compiler can vectorize freely.
                         
