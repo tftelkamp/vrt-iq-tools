@@ -198,15 +198,21 @@ int main(int argc, char* argv[])
     cal_time  = root.get<uint64_t>("global.vrt:cal_time", 0);
     time_adjust  = sigmf_timestamp_adjustment(root);
 
+    // vrt_to_sigmf writes the integer RF frequency to core:frequency and the
+    // fractional part (Hz) to vrt:frac_frequency
+    double frac_freq = 0;
     for (auto& item : root.get_child("captures")) {
-        freq = item.second.get<double>("core:frequency");
+        frac_freq = item.second.get<double>("vrt:frac_frequency", 0);
+        freq = item.second.get<double>("core:frequency") + frac_freq;
         start_time_str = item.second.get<std::string>("core:datetime");
     }
 
     printf("SigMF meta data:\n");
     printf("    Start time: %s\n", start_time_str.c_str());
     printf("    Sample rate: %i\n", (int)rate);
-    printf("    Frequency: %lli\n", (long long int)freq);
+    printf("    Frequency: %lli\n", (long long int)llround(freq));
+    if (frac_freq != 0)
+        printf("    Fractional frequency: %e Hz\n", frac_freq);
     printf("    Gain: %i\n", (int)gain);
     printf("    Reference: %s\n", ref.c_str());
     printf("    Time calibration: %s\n", time_cal.c_str());
@@ -276,15 +282,19 @@ int main(int argc, char* argv[])
         cal_time2  = root2.get<uint64_t>("global.vrt:cal_time", 0);
         time_adjust2  = sigmf_timestamp_adjustment(root2);
 
+        double frac_freq2 = 0;
         for (auto& item : root2.get_child("captures")) {
-            freq2           = item.second.get<double>("core:frequency", freq);
+            frac_freq2      = item.second.get<double>("vrt:frac_frequency", 0);
+            freq2           = item.second.get<double>("core:frequency", freq) + frac_freq2;
             start_time_str2 = item.second.get<std::string>("core:datetime", start_time_str);
         }
 
         printf("Second SigMF meta data:\n");
         printf("    Start time: %s\n", start_time_str2.c_str());
         printf("    Sample rate: %i\n", (int)rate2);
-        printf("    Frequency: %lli\n", (long long int)freq2);
+        printf("    Frequency: %lli\n", (long long int)llround(freq2));
+        if (frac_freq2 != 0)
+            printf("    Fractional frequency: %e Hz\n", frac_freq2);
         printf("    Gain: %i\n", (int)gain2);
         printf("    Reference: %s\n", ref2.c_str());
         printf("    Time calibration: %s\n", time_cal2.c_str());

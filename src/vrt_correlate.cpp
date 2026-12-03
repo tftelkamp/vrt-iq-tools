@@ -100,6 +100,10 @@ int main(int argc, char* argv[])
     double delay_correction = 0;
     double clock_delay = 0;
     double phase_offset = 0;
+    // offset (Hz) of the actual RF frequency from the integer RF frequency per
+    // site: the fractional RF frequency of the VRT stream, or --f1/--f2
+    double freq_offset_1 = 0;
+    double freq_offset_2 = 0;
 
     double range_u = 0;
     double range_v = 0;
@@ -149,6 +153,8 @@ int main(int argc, char* argv[])
         ("clock-offset", po::value<double>(&clock_offset)->default_value(0), "total clock offset")
         ("c1", po::value<double>(&clock_offset_1)->default_value(0), "clock offset site 1")
         ("c2", po::value<double>(&clock_offset_2)->default_value(0), "clock offset site 2")
+        ("f1", po::value<double>(&freq_offset_1), "RF frequency offset site 1 (Hz), overrides the fractional RF frequency of the VRT stream")
+        ("f2", po::value<double>(&freq_offset_2), "RF frequency offset site 2 (Hz), overrides the fractional RF frequency of the VRT stream")
         ("s1", po::value<std::string>(&site1), "name of site 1")
         ("s2", po::value<std::string>(&site2), "name of site 2")
         ("object", po::value<std::string>(&object), "name of object")
@@ -447,6 +453,13 @@ int main(int argc, char* argv[])
                 clock_offset = -clock_offset_1 + clock_offset_2;
             }
 
+            // A frequency offset shifts only the local oscillator, not the
+            // sample clock: it is corrected as a phase rate, without a delay.
+            if (not vm.count("f1"))
+                freq_offset_1 = vrt_context[0].rf_frac_freq;
+            if (not vm.count("f2"))
+                freq_offset_2 = vrt_context[1].rf_frac_freq;
+
             if ((vrt_context[0].timestamp_calibration_time != 0) && (vrt_context[1].timestamp_calibration_time != 0)) {
                 int64_t seconds = vrt_context[0].integer_seconds_timestamp;
                 int64_t frac_seconds = vrt_context[0].fractional_seconds_timestamp;
@@ -464,6 +477,8 @@ int main(int argc, char* argv[])
                 printf("#    Bin size [Hz]: %.2f\n", ((double)vrt_context[0].sample_rate)/((double)num_bins));
                 printf("#    Integrations: %u\n", integrations);
                 printf("#    Integration Time [sec]: %.2f\n", (double)integrations*(double)num_bins/(double)vrt_context[0].sample_rate);
+                printf("#    Frequency offset site 1 [Hz]: %e%s\n", freq_offset_1, vm.count("f1") ? " (--f1)" : "");
+                printf("#    Frequency offset site 2 [Hz]: %e%s\n", freq_offset_2, vm.count("f2") ? " (--f2)" : "");
             } else {
                 uint32_t first_col = 5;
                 printf("# %%ECSV 1.0\n");
@@ -507,6 +522,8 @@ int main(int argc, char* argv[])
                 printf("#   - {clock_offset_2: %.6e}\n", clock_offset_2);
                 printf("#   - {delay_correction: %.6e}\n", delay_correction);
                 printf("#   - {delay_offset: %.6e}\n", cable_delay);
+                printf("#   - {frequency_offset_1: %.6e}\n", freq_offset_1);
+                printf("#   - {frequency_offset_2: %.6e}\n", freq_offset_2);
                 printf("#   - {mode: %s}\n", correlation ? "cross-correlation" : "cross-spectrum");
                 printf("#   - {bins: %u}\n", num_bins);
                 printf("#   - {col_first_bin: %u}\n", first_col);
@@ -720,7 +737,13 @@ int main(int argc, char* argv[])
                             integration_start_delta_range = current_delta_range;
                         }
 
-                        std::complex<double> phase_correction = std::exp(complexi*-2.0*pi*( (double)vrt_context[0].rf_freq*current_delay + (double)phase_offset/360.0));
+                        // A local oscillator that is high by f_k shifts the baseband of
+                        // site k down by f_k, so the cross spectrum rotates at
+                        // -(f_1 - f_2): undo that on site 1. This equals the phase rate
+                        // of the clock offset term for f_k = c_k * rf_freq.
+                        const double freq_phase = (freq_offset_1 - freq_offset_2)*(t - t0);
+
+                        std::complex<double> phase_correction = std::exp(complexi*-2.0*pi*( (double)vrt_context[0].rf_freq*current_delay - freq_phase + (double)phase_offset/360.0));
 
                         // correlate and integrate
                         // frac_corr is a linear phase ramp in fftshift bin order.
