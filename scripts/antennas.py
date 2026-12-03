@@ -25,12 +25,13 @@ ANTENNA_TABLE = {
     'delft': EarthLocation(lat=51.999153, lon=4.373352, height=92, ellipsoid="WGS84"),  # estimation
     'ata_1a': EarthLocation.from_geocentric(-2524036.0307912203*u.m, -4123528.101172219*u.m, 4147706.408318585*u.m),
     'ata_4j': EarthLocation.from_geocentric(-2523898.1150373477*u.m, -4123456.314794732*u.m, 4147860.3045849088*u.m),
-    # Positions below are for epoch 2026.92 (2026-12-02); plate motion moves them
+    # Positions below are for epoch 2026.5; plate motion moves them
     # about 2.5 cm/yr, so re-propagate them with the velocities given.
     # wsrt_rt2: antenna 7 from Charlot et al. 2002 (ITRF2000, epoch 1997.0, +-2 cm),
     #   moved 5 dish spacings (5 x 144 m) to RT2 using the 1997 relative array
-    #   geometry, then propagated with v = (-13.53, 17.04, 8.73) mm/yr
-    'wsrt_rt2': EarthLocation.from_geocentric(3828734.055*u.m, 442732.850*u.m, 5064921.831*u.m),
+    #   geometry, then propagated using etrs-itrs by converting
+    #   ITRF2000(1997.0) -> ETRS2000 -> ITRF2020(2026.5)
+    'wsrt_rt2': EarthLocation.from_geocentric(3828733.675*u.m,  442732.747*u.m, 5064921.869*u.m),
     # effelsberg: GSFC solution 2020c (sked position.cat, epoch 2021.0),
     #   propagated with the GSFC 2019d velocity v = (-14.31, 16.75, 10.77) mm/yr
     'effelsberg': EarthLocation.from_geocentric(4033947.1176*u.m, 486991.0113*u.m, 4900431.2157*u.m)
