@@ -220,7 +220,7 @@ int main(int argc, char* argv[])
 
     // variables to be set by po
     std::string file, type, zmq_address, rtl_address;
-    uint16_t port, rtl_port, ctrl_port;
+    uint16_t instance, port, main_port, rtl_port, ctrl_port;
     uint32_t channel;
     float scale;
     int hwm;
@@ -247,9 +247,10 @@ int main(int argc, char* argv[])
         ("scale", po::value<float>(&scale)->default_value(256.0), "divisor for the 16 to 8 bit conversion (default 256: 16 bit full scale maps to 8 bit full scale); the gain set by the client is applied on top")
         ("address", po::value<std::string>(&zmq_address)->default_value("localhost"), "VRT ZMQ address")
         ("rtl-address", po::value<std::string>(&rtl_address)->default_value("0.0.0.0"), "RTL-TCP address (default 0.0.0.0)")
-        ("port", po::value<uint16_t>(&port)->default_value(50100), "VRT ZMQ port")
+        ("instance", po::value<uint16_t>(&instance)->default_value(0), "VRT ZMQ instance")
+        ("port", po::value<uint16_t>(&port), "VRT ZMQ port (overrides instance)")
         ("rtl-port", po::value<uint16_t>(&rtl_port)->default_value(1234), "RTL-TCP port (default 1234)")
-        ("control-port", po::value<uint16_t>(&ctrl_port)->default_value(50300), "VRT ZMQ control port")
+        ("control-port", po::value<uint16_t>(&ctrl_port), "VRT ZMQ control port (default: VRT ZMQ port + 200)")
         ("hwm", po::value<int>(&hwm)->default_value(10000), "VRT ZMQ HWM")
     ;
     // clang-format on
@@ -272,6 +273,15 @@ int main(int argc, char* argv[])
     bool int_second_option      = vm.count("int-second") > 0;
     bool ctrl                   = vm.count("control") > 0;
     bool dither                 = vm.count("no-dither") == 0;
+
+    if (vm.count("port") > 0) {
+        main_port = port;
+    } else {
+        main_port = DEFAULT_MAIN_PORT + MAX_CHANNELS*instance;
+    }
+    if (vm.count("control-port") == 0) {
+        ctrl_port = main_port + (DEFAULT_CONTROL_PORT - DEFAULT_MAIN_PORT);
+    }
 
     if (not (scale > 0.0f) or not std::isfinite(scale)) {
         fprintf(stderr, "argument error: scale must be larger than 0\n");
@@ -423,7 +433,7 @@ int main(int argc, char* argv[])
         // ZMQ. Subscribe only now, so that the client gets current samples.
         void *subscriber = zmq_socket(context, ZMQ_SUB);
         int rc = zmq_setsockopt (subscriber, ZMQ_RCVHWM, &hwm, sizeof hwm);
-        std::string connect_string = "tcp://" + zmq_address + ":" + std::to_string(port);
+        std::string connect_string = "tcp://" + zmq_address + ":" + std::to_string(main_port);
         rc = zmq_connect(subscriber, connect_string.c_str());
         if (rc != 0) {
             fprintf(stderr, "Failed to connect to %s: %s\n", connect_string.c_str(), zmq_strerror(zmq_errno()));
