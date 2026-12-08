@@ -102,6 +102,7 @@ int main(int argc, char* argv[])
         ("update-time", po::value<float>(&update_time)->default_value(1.0), "update time (seconds)")
         // ("ecsv", "output in ECSV format (Astropy)")
         ("temperature", "output temperature")
+        ("freq-offset", "output the measured RF frequency offset (nan while there is no measurement)")
         ("null", "run without writing to file")
         ("continue", "don't abort on a bad packet")
         ("dt-trace", "use DT trace data in VRT stream")
@@ -134,6 +135,7 @@ int main(int argc, char* argv[])
     bool int_second             = int_interval || (bool)vm.count("int-second");
     bool dt_trace               = vm.count("dt-trace") > 0;
     bool log_temp               = vm.count("temperature") > 0;
+    bool log_freq_offset        = vm.count("freq-offset") > 0;
     bool zmq_split              = vm.count("zmq-split") > 0;
 
     context_type vrt_context;
@@ -237,6 +239,9 @@ int main(int argc, char* argv[])
             if (log_temp) {
                 printf("# - {name: temperature_deg_c, datatype: float64}\n");
             }
+            if (log_freq_offset) {
+                printf("# - {name: rf_freq_offset_hz, unit: Hz, datatype: float64}\n");
+            }
             if (dt_trace) {
                 printf("# - {name: ext_context_timestamp, datatype: float64}\n");
                 printf("# - {name: current_az_deg, unit: deg, datatype: float64}\n");
@@ -261,6 +266,8 @@ int main(int argc, char* argv[])
             printf("data_timestamp, context_timestamp, center_freq_hz, sample_rate, rx_gain");
             if (log_temp)
                 printf(", temperature_deg_c");
+            if (log_freq_offset)
+                printf(", rf_freq_offset_hz");
             if (dt_trace)
                 printf(", ext_context_timestamp, current_az_deg, current_el_deg, current_az_error_deg, current_el_error_deg, current_az_speed_deg, current_el_speed_deg, current_az_offset_deg, current_el_offset_deg, current_ra_h, current_dec_deg, setpoint_ra_h, setpoint_dec_deg, radec_error_angle_deg, radec_error_bearing_deg, focusbox_mm");
             printf("\n");
@@ -311,6 +318,13 @@ int main(int argc, char* argv[])
 
                 if (log_temp)
                     printf(", %.2f", vrt_context.temperature);
+                // only in the context packets while it is measured (e.g. against a PPS)
+                if (log_freq_offset) {
+                    if (vrt_context.has_rf_freq_offset)
+                        printf(", %.3f", vrt_context.rf_freq_offset);
+                    else
+                        printf(", nan");
+                }
                 if (dt_trace) {
                     printf(", %lu.%09li", static_cast<unsigned long>(dt_ext_context.integer_seconds_timestamp), static_cast<long>(dt_ext_context.fractional_seconds_timestamp/1e3));
                     printf(", %.3f, %.3f, %.3f, %.3f, %.3f, %.3f, %.3f, %.3f, %.3f, %.3f, %.3f, %.3f, %.3f, %.3f, %.3f",

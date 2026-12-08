@@ -80,7 +80,7 @@ Alternatively, the project can be built with the Makefile. To do that, edit the 
 * `vrt_soapy`: Make existing VRT instances (on localhost, on standard ports) available as [Soapy](https://github.com/pothosware/SoapySDR) devices.
 
 ### Miscellaneous:
-* `vrt_metadata`: Print metadata of a VRT stream.
+* `vrt_metadata`: Print metadata of a VRT stream. `--freq-offset` adds the measured RF frequency offset as a column.
 * `vrt_forwarder`: Forward ZMQ stream.
 * `vrt_to_void`: Template for new clients and connection testing.
 * `control_vrt`: Control devices, e.g. to set gain or frequency.
