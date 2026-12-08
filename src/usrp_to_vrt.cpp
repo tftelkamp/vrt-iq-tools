@@ -1414,6 +1414,13 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
     bool ref_locked = true;
     bool ref_locked_state = true;
 
+    // PPS (--pps): rate of the device clock against the PPS, from the device time latched at
+    // each edge. The LO runs from the same clock, so this is the error of the LO.
+    vrt_pps_rate pps_rate;
+    uhd::time_spec_t pps_edge_time(0.0);
+    bool pps_have_edge = false;
+    int64_t pps_second = 0; // seconds counted by the PPS edges
+
     // time keeping
     auto start_time = std::chrono::steady_clock::now();
     // auto stop_time =
@@ -1529,6 +1536,35 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
             pc.fields.integer_seconds_timestamp = md.time_spec.get_full_secs();
             pc.fields.fractional_seconds_timestamp = (uint64_t)1e12 * md.time_spec.get_frac_secs();
 
+            // PPS: the device time latched at the last edge
+            uhd::time_spec_t last_pps(0.0);
+            bool pps_present = false;
+            if (actual_time_source == "external") {
+                last_pps    = usrp->get_time_last_pps();
+                pps_present = md.time_spec.get_full_secs() - last_pps.get_full_secs() < 3;
+
+                if (not pps_present) {
+                    // measure again from the edges after the gap
+                    pps_rate.reset();
+                    pps_have_edge = false;
+                } else if (not pps_have_edge or last_pps != pps_edge_time) {
+                    if (pps_have_edge) {
+                        // must be a whole number of seconds after the previous edge
+                        const double dt = (last_pps - pps_edge_time).get_real_secs();
+                        const int64_t k = llround(dt);
+                        if (k < 1 or fabs(dt - (double)k) > (double)k * 20e-6)
+                            pps_rate.reset();
+                        pps_second += std::max<int64_t>(k, 1);
+                    }
+                    pps_rate.add(pps_second, {(int64_t)last_pps.get_full_secs(),
+                                              (uint64_t)llround(last_pps.get_frac_secs() * 1e12)});
+                    pps_edge_time = last_pps;
+                    pps_have_edge = true;
+                }
+            }
+            double clock_error = 0;
+            const bool clock_error_valid = pps_present and pps_rate.full() and pps_rate.rate(&clock_error);
+
             for (size_t ch = 0; ch < channel_nums.size(); ch++) {
                 size_t channel = channel_nums[ch];
 
@@ -1563,15 +1599,23 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
                     pc.fields.stream_id = 1<<ch;
                 pc.if_context.bandwidth                         = usrp->get_rx_bandwidth(channel); // 0.8*usrp->get_rx_rate(); // bandwith is set to 80% of sample rate
                 pc.if_context.sample_rate                       = usrp->get_rx_rate(channel);
+                // frequency that is derived from the device clock
+                double device_freq;
                 if (enable_mixer and channel == mixer_rx_channel) {
                     // the USRP is the IF of the external mixer, report the RF frequency
                     pc.if_context.rf_reference_frequency        = mixer_rf;
                     pc.if_context.if_reference_frequency        = usrp->get_rx_freq(channel);
+                    device_freq                                 = mixer_rf; // the mixer LO is the TX
                 } else {
-                    pc.if_context.rf_reference_frequency        = usrp->get_rx_freq(channel)+if_freq;
+                    device_freq                                 = usrp->get_rx_freq(channel);
+                    pc.if_context.rf_reference_frequency        = device_freq+if_freq;
                     pc.if_context.if_reference_frequency        = if_freq; // 0 for Zero-IF
                 }
-                pc.if_context.rf_reference_frequency_offset     = 0;
+                // LO error measured against the PPS (true RF frequency = RF reference frequency
+                // + offset). Only sent while there is a measurement over a full window of edges.
+                // It moves with every edge, so it does not count as a context change.
+                pc.if_context.has.rf_reference_frequency_offset = clock_error_valid;
+                pc.if_context.rf_reference_frequency_offset     = clock_error_valid ? clock_error * device_freq : 0;
                 pc.if_context.if_band_offset                    = lo_offset;  //todo
                 pc.if_context.gain.stage1                       = usrp->get_rx_gain(channel);
                 pc.if_context.gain.stage2                       = 0;
@@ -1590,10 +1634,9 @@ int UHD_SAFE_MAIN(int argc, char* argv[])
 
                 // timestamp_adjustment
                 if (actual_time_source=="external") {
-                    double pps_frac_time = usrp->get_time_last_pps().get_frac_secs();
-                    int64_t pps_integer_seconds = usrp->get_time_last_pps().get_full_secs();
+                    double pps_frac_time = last_pps.get_frac_secs();
 
-                    if (md.time_spec.get_full_secs() - pps_integer_seconds < 3) {
+                    if (pps_present) {
                         pps_frac_time -= pps_offset;
                         if (pps_frac_time > 0.5)
                             pps_frac_time -= 1;

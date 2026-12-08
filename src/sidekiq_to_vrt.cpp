@@ -21,6 +21,9 @@
 // themselves follow the PPS: every edge re-anchors them (sample at the edge =
 // that second) and the sample rate is corrected by the clock error measured
 // against the PPS, so they don't drift with the card's oscillator.
+// The same clock error is the error of the LO: it is reported in the context
+// packets as rf_reference_frequency_offset (Hz, positive: LO high), as long as
+// it is measured.
 //
 
 #include <dirent.h>
@@ -923,12 +926,7 @@ int main(int argc, char* argv[])
     double stream_rate = actual_sample_rate;
 
     // PPS monitoring (--pps)
-    const int PPS_HISTORY = 16;          // edges used to measure the clock rate
-    struct pps_edge {
-        uint64_t sys;
-        int64_t second;
-    } pps_history[PPS_HISTORY];
-    int pps_history_len              = 0;
+    vrt_pps_rate pps_rate;                    // clock rate, fitted over the last edges
     bool pps_have_edge               = false; // last accepted edge below is valid
     uint64_t pps_edge_sys            = 0;
     uint64_t pps_edge_rf             = 0;
@@ -1075,17 +1073,11 @@ int main(int argc, char* argv[])
             pps_present = true;
         }
 
-        // clock rate over the last PPS_HISTORY edges
-        if (pps_history_len == PPS_HISTORY) {
-            std::move(pps_history + 1, pps_history + PPS_HISTORY, pps_history);
-            pps_history_len--;
-        }
-        pps_history[pps_history_len++] = {sys, second};
-        if (pps_history_len >= 2) {
-            const pps_edge& first = pps_history[0];
-            const long double ticks_per_s =
-                (long double)(sys - first.sys) / (long double)(second - first.second);
-            clock_ppm       = (double)((ticks_per_s / (long double)sys_freq - 1.0L) * 1e6L);
+        // clock rate: fit over the system timestamps latched at the last edges
+        pps_rate.add(second, sys_ticks_to_time(sys, sys_freq));
+        double clock_error;
+        if (pps_rate.rate(&clock_error)) {
+            clock_ppm       = clock_error * 1e6;
             clock_ppm_valid = true;
         }
 
@@ -1407,6 +1399,7 @@ int main(int argc, char* argv[])
             if (pps_present and now - last_pps_seen > std::chrono::milliseconds(1500)) {
                 pps_present = false;
                 pps_losses++;
+                pps_rate.reset(); // measure again from the edges after the gap
                 if (pps_tracking and anchored) {
                     // stop steering; continue at the measured clock rate
                     anchor_time = packet_time(last_block_rf);
@@ -1450,7 +1443,15 @@ int main(int argc, char* argv[])
             pc.if_context.bandwidth                     = actual_bandwidth;
             pc.if_context.sample_rate                   = actual_sample_rate;
             pc.if_context.rf_reference_frequency        = freq;
-            pc.if_context.rf_reference_frequency_offset = 0;
+            // LO error measured against the PPS (true RF frequency = freq +
+            // offset): the LO and the system timestamp run from the same
+            // oscillator. Only sent while there is a measurement over a full
+            // window of edges. It moves with every edge, so it does not count
+            // as a context change.
+            if (pps_present and pps_rate.full()) {
+                pc.if_context.has.rf_reference_frequency_offset = true;
+                pc.if_context.rf_reference_frequency_offset     = clock_ppm * 1e-6 * freq;
+            }
             pc.if_context.if_reference_frequency        = if_freq; // 0 for Zero-IF
             pc.if_context.if_band_offset                = 0;
             pc.if_context.gain.stage1                   = gain_index;

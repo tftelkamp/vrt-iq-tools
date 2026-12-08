@@ -253,11 +253,68 @@ inline struct vrt_time_ps vrt_time_now(void) {
     return t;
 }
 
+/* Rate of a device clock against a PPS: a least-squares fit over the device
+ * time latched at the last VRT_PPS_RATE_EDGES edges. The latch has a resolution
+ * of one clock tick, which the two end points alone would leave in the result;
+ * the fit uses every edge. The result is the mean rate over the window, so it
+ * lags a drifting oscillator by half of it: 12 edges was the best compromise
+ * measured on a Sidekiq (40 MHz clock, TCXO) against a locked carrier. */
+#define VRT_PPS_RATE_EDGES 12
+
+struct vrt_pps_rate {
+    int64_t second[VRT_PPS_RATE_EDGES];            // PPS second of each edge
+    struct vrt_time_ps device[VRT_PPS_RATE_EDGES]; // device time latched at it
+    int len = 0;
+
+    void reset() { len = 0; }
+
+    // the fit covers a full window
+    bool full() const { return len == VRT_PPS_RATE_EDGES; }
+
+    void add(int64_t pps_second, struct vrt_time_ps device_time) {
+        if (len == VRT_PPS_RATE_EDGES) {
+            for (int i = 1; i < len; i++) {
+                second[i - 1] = second[i];
+                device[i - 1] = device[i];
+            }
+            len--;
+        }
+        second[len] = pps_second;
+        device[len] = device_time;
+        len++;
+    }
+
+    // Fractional rate error of the device clock (positive: fast). Needs two edges.
+    bool rate(double* error) const {
+        if (len < 2)
+            return false;
+        double st = 0, sx = 0, stt = 0, stx = 0;
+        for (int i = 0; i < len; i++) {
+            const int64_t seconds = second[i] - second[0];
+            // device time gained on the PPS since the first edge, in seconds
+            const double x = (double)(device[i].seconds - device[0].seconds - seconds)
+                             + (double)((int64_t)device[i].frac_ps - (int64_t)device[0].frac_ps) * 1e-12;
+            const double t = (double)seconds;
+            st  += t;
+            sx  += x;
+            stt += t * t;
+            stx += t * x;
+        }
+        const double det = len * stt - st * st;
+        if (det <= 0)
+            return false;
+        *error = (len * stx - st * sx) / det;
+        return true;
+    }
+};
+
 struct context_type {
     bool context_received;
     bool context_changed;
     int64_t rf_freq;
     double rf_frac_freq;
+    bool has_rf_freq_offset; // the last context packet had an RF reference frequency offset
+    double rf_freq_offset;   // Hz, true RF frequency = RF reference frequency + this offset
     uint32_t sample_rate;
     int32_t gain;
     float temperature;
@@ -299,6 +356,9 @@ void init_context(context_type* context) {
     context->context_changed = false;
     context->last_data_counter = -1;
     context->rf_freq = 0;
+    context->rf_frac_freq = 0;
+    context->has_rf_freq_offset = false;
+    context->rf_freq_offset = 0;
     context->sample_rate = 0;
     context->gain = 0;
     context->bandwidth = 0;
@@ -352,6 +412,8 @@ void vrt_print_context(context_type* vrt_context) {
     printf("#    Sample Rate [samples per second]: %i\n", vrt_context->sample_rate);
     printf("#    RF Freq [Hz]: %lld\n", (long long int)vrt_context->rf_freq);
     printf("#    RF frac. Freq [Hz]: %e\n", vrt_context->rf_frac_freq);
+    if (vrt_context->has_rf_freq_offset)
+        printf("#    RF Freq offset [Hz]: %.3f\n", vrt_context->rf_freq_offset);
     printf("#    Bandwidth [Hz]: %i\n", vrt_context->bandwidth);
     printf("#    Gain [dB]: %i\n", vrt_context->gain);
     if (vrt_context->has_payload_format)
@@ -414,6 +476,12 @@ bool vrt_process(uint32_t* buffer, uint32_t size, context_type* vrt_context, pac
                 vrt_context->rf_freq = (int64_t)round(c.rf_reference_frequency);
                 vrt_context->rf_frac_freq = c.rf_reference_frequency - (double)vrt_context->rf_freq;
             }
+
+            // Measured error of the RF reference frequency (e.g. against a PPS). Only sent
+            // while there is a measurement, so its presence follows every packet.
+            vrt_context->has_rf_freq_offset = c.has.rf_reference_frequency_offset;
+            if (c.has.rf_reference_frequency_offset)
+                vrt_context->rf_freq_offset = c.rf_reference_frequency_offset;
 
             if (c.has.bandwidth)
                 vrt_context->bandwidth = c.bandwidth;

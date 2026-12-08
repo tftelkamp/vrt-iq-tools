@@ -40,19 +40,19 @@ Alternatively, the project can be built with the Makefile. To do that, edit the 
 
 ### Creating a VRT stream from an SDR or file:
 
-* `usrp_to_vrt`: Create VRT stream from an [Ettus USRP](https://www.ettus.com/products/) SDR device (e.g. B210). Also supports transmit.
+* `usrp_to_vrt`: Create VRT stream from an [Ettus USRP](https://www.ettus.com/products/) SDR device (e.g. B210). Also supports transmit. With `--pps` the context packets carry the LO error measured against the PPS (RF reference frequency offset, in Hz).
 * `rfspace_to_vrt`: Create VRT stream from [RFSpace](http://www.rfspace.com) SDR device.
 * `rtlsdr_to_vrt`: Create VRT stream from [RTL-SDR](https://www.rtl-sdr.com/) device.
 * `airspy_to_vrt`: Create VRT stream from [Airspy R2 and mini](https://airspy.com/airspy-r2/) device.
 * `airspyhf_to_vrt`: Create VRT stream from [Airspy HF+](https://airspy.com/airspy-hf-plus/) device.
 * `iio_to_vrt`: Create VRT stream from an IIO device, such as the [ADALM-PLUTO](https://www.analog.com/en/resources/evaluation-hardware-and-software/evaluation-boards-kits/adalm-pluto.html).
-* `sidekiq_to_vrt`: Create VRT stream from an [Epiq Sidekiq](https://epiqsolutions.com) SDR (mPCIe, M.2). With `--pps` the clock is synchronized to an external PPS (e.g. from GPS), and with `--pps-track` the timestamps follow the PPS edges.
+* `sidekiq_to_vrt`: Create VRT stream from an [Epiq Sidekiq](https://epiqsolutions.com) SDR (mPCIe, M.2). With `--pps` the clock is synchronized to an external PPS (e.g. from GPS), and with `--pps-track` the timestamps follow the PPS edges. The LO error measured against the PPS is sent in the context packets (RF reference frequency offset, in Hz).
 * `sigmf_to_vrt`: Create VRT stream from [SigMF](https://sigmf.org) recording, or with `--vrt` from a VRT recording.
 * `play_vrt`: Create VRT stream from [SigMF](https://sigmf.org) recording, intended for transmitting.
 
 ### Clients:
 
-* `vrt_to_sigmf`: Store IQ and metadata as [SigMF](https://sigmf.org) recording, or with `--vrt` as raw VRT.
+* `vrt_to_sigmf`: Store IQ and metadata as [SigMF](https://sigmf.org) recording, or with `--vrt` as raw VRT. A measured RF frequency offset in the stream is stored as `vrt:rf_frequency_offset` (Hz), and `sigmf_to_vrt` plays it back.
 * `vrt_spectrum`: Create spectra, store in CSV or ECSV format (compatible with [Astropy](https://astropy.org)). With `--gnuplot`, output can be piped to Gnuplot. With `--fftmax` you can show only the frequency of the bin with the maximum. Used for Doppler tracking. Options `--two` and `--four` to square and double square the signal before making a spectrum.
 * `vrt_to_filterbank`: Create spectra, store in [sigproc](https://sigproc.sourceforge.net/) filterbank format.
 * `vrt_rffft`: Create spectra and store in [STRF](https://github.com/cbassa/strf) format.

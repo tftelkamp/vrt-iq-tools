@@ -103,6 +103,8 @@ int main(int argc, char* argv[])
     double rate2, freq2, bw2;
     uint64_t cal_time, cal_time2;
     int64_t time_adjust, time_adjust2;
+    // measured RF frequency offset in Hz (vrt:rf_frequency_offset), if the recording has one
+    boost::optional<double> freq_offset, freq_offset2;
     bool merge;
 
     FILE *read_ptr;
@@ -197,6 +199,7 @@ int main(int argc, char* argv[])
     stream_id = root.get<uint32_t>("global.vrt:stream_id", 0);
     cal_time  = root.get<uint64_t>("global.vrt:cal_time", 0);
     time_adjust  = sigmf_timestamp_adjustment(root);
+    freq_offset  = root.get_optional<double>("global.vrt:rf_frequency_offset");
 
     // vrt_to_sigmf writes the integer RF frequency to core:frequency and the
     // fractional part (Hz) to vrt:frac_frequency
@@ -218,6 +221,8 @@ int main(int argc, char* argv[])
     printf("    Time calibration: %s\n", time_cal.c_str());
     printf("    Cal time: %llu\n", (long long unsigned int)cal_time);
     printf("    Timestamp adjustment: %.12f s\n", (double)time_adjust / 1e12);
+    if (freq_offset)
+        printf("    RF frequency offset: %.6f Hz\n", *freq_offset);
     printf("    Data type: %s\n", type.c_str());
     printf("    Stream ID: %u\n", stream_id);
 
@@ -281,6 +286,7 @@ int main(int argc, char* argv[])
         stream_id2 = root2.get<uint32_t>("global.vrt:stream_id", 2);
         cal_time2  = root2.get<uint64_t>("global.vrt:cal_time", 0);
         time_adjust2  = sigmf_timestamp_adjustment(root2);
+        freq_offset2  = root2.get_optional<double>("global.vrt:rf_frequency_offset");
 
         double frac_freq2 = 0;
         for (auto& item : root2.get_child("captures")) {
@@ -300,6 +306,8 @@ int main(int argc, char* argv[])
         printf("    Time calibration: %s\n", time_cal2.c_str());
         printf("    Cal time: %llu\n", (long long unsigned int)cal_time2);
         printf("    Timestamp adjustment: %.12f s\n", (double)time_adjust2 / 1e12);
+        if (freq_offset2)
+            printf("    RF frequency offset: %.6f Hz\n", *freq_offset2);
         printf("    Data type: %s\n", type2.c_str());
         printf("    Stream ID: %u\n", stream_id2);
 
@@ -513,7 +521,10 @@ int main(int argc, char* argv[])
             pc.if_context.bandwidth                         = bw;
             pc.if_context.sample_rate                       = rate;
             pc.if_context.rf_reference_frequency            = freq;
-            pc.if_context.rf_reference_frequency_offset     = 0;
+            if (freq_offset) {
+                pc.if_context.has.rf_reference_frequency_offset = true;
+                pc.if_context.rf_reference_frequency_offset     = *freq_offset;
+            }
             pc.if_context.if_reference_frequency            = 0; // Zero-IF
             pc.if_context.gain.stage1                       = gain;
             pc.if_context.gain.stage2                       = 0;
@@ -552,7 +563,10 @@ int main(int argc, char* argv[])
                 pc2.if_context.bandwidth                         = bw2;
                 pc2.if_context.sample_rate                       = rate2;
                 pc2.if_context.rf_reference_frequency            = freq2;
-                pc2.if_context.rf_reference_frequency_offset     = 0;
+                if (freq_offset2) {
+                    pc2.if_context.has.rf_reference_frequency_offset = true;
+                    pc2.if_context.rf_reference_frequency_offset     = *freq_offset2;
+                }
                 pc2.if_context.if_reference_frequency            = 0;
                 pc2.if_context.gain.stage1                       = gain2;
                 pc2.if_context.gain.stage2                       = 0;

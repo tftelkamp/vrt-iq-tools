@@ -445,6 +445,9 @@ int main(int argc, char* argv[])
                     if (vrt_context.timestamp_adjustment != 0) {
                         json += str(boost::format("        \"vrt:timestamp_adjustment\": %.12f,\n") % ((double)vrt_context.timestamp_adjustment/1e12));
                     }
+                    if (vrt_context.has_rf_freq_offset) {
+                        json += str(boost::format("        \"vrt:rf_frequency_offset\": %.6f,\n") % vrt_context.rf_freq_offset);
+                    }
                     json += str(boost::format(
                     "        \"vrt:rx_gain\": %i,\n"
                     "        \"vrt:bandwidth\": %u,\n"
