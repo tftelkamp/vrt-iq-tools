@@ -185,11 +185,11 @@ int main(int argc, char* argv[])
 
         for (auto& item : root.get_child("captures")) {
             freq = item.second.get<double>("core:frequency", tx_freq);
-            start_time_str = item.second.get<std::string>("core:datetime");
+            start_time_str = item.second.get<std::string>("core:datetime", "");
         }
 
         printf(" SigMF meta data:\n");
-        printf("      Start time: %s\n", start_time_str.c_str());
+        printf("      Start time: %s\n", start_time_str.empty() ? "(none)" : start_time_str.c_str());
         printf("     Sample rate: %i\n", (int)rate);
         printf("            Gain: %i\n", (int)gain);
         printf("       Frequency: %lli\n", (long long int)freq);
@@ -197,6 +197,11 @@ int main(int argc, char* argv[])
         printf("       Stream ID: %u\n", stream_id);
 
         // Some Checks
+
+        if (start_time_str.empty() and timed_tx and not start_at_timestamp and tx_int <= 0) {
+            printf("--timed-tx needs core:datetime in the SigMF meta data, or use --start-time\n");
+            exit(1);
+        }
 
         if (type != "ci16_le") {
             printf("Only 16 bit complex int data format supported (\"ci16_le\")\n");
@@ -300,8 +305,8 @@ int main(int argc, char* argv[])
 
     struct vrt_time_ps t1 = {0, 0};
 
-    if (read_stdin) {
-        // now
+    if (read_stdin or start_time_str.empty()) {
+        // no start time in the input: now
         t1 = vrt_time_now();
         timed_tx = false;
     } else {
