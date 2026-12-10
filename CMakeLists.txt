@@ -152,6 +152,17 @@ else()
     WARNING "Airspy HF+ library not found, not building airspyhf_to_vrt")
 endif()
 
+find_library(HYDRASDR_LIBRARY hydrasdr)
+if(HYDRASDR_LIBRARY)
+	find_path(HYDRASDR_INCLUDE_DIR NAMES libhydrasdr/hydrasdr.h REQUIRED)
+  add_executable(hydrasdr_to_vrt src/hydrasdr_to_vrt.cpp)
+  target_include_directories(hydrasdr_to_vrt PRIVATE ${HYDRASDR_INCLUDE_DIR})
+  target_link_libraries(hydrasdr_to_vrt PRIVATE ${HYDRASDR_LIBRARY})
+else()
+  message(
+	  WARNING "HydraSDR library not found, not building hydrasdr_to_vrt")
+endif()
+
 find_library(IIO_LIBRARY iio)
 find_library(AD9361_LIBRARY ad9361)
 if(IIO_LIBRARY AND AD9361_LIBRARY)
