@@ -176,7 +176,9 @@ class VrtDevice : public SoapySDR::Device {
     void closeStream(SoapySDR::Stream *stream) override
     {
         vrt_soapy_debug(std::string("closeStream"));
-        delete reinterpret_cast<VrtStream *>(stream);
+        auto *vrt_stream = reinterpret_cast<VrtStream *>(stream);
+        zmq_close(vrt_stream->zmq_subscriber);
+        delete vrt_stream;
     }
 
     int activateStream(
