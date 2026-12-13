@@ -203,7 +203,6 @@ class VrtDevice : public SoapySDR::Device {
         flags = 0;
         timeNs = 0;
         size_t cur_buff_idx = 0;
-        long timeoutRemaining = timeoutUs;
         auto deadline = zmq_stopwatch_start();
         auto *stream = reinterpret_cast<VrtStream*>(s);
 
@@ -212,15 +211,19 @@ class VrtDevice : public SoapySDR::Device {
 
             if (stream->cur_packet_idx >= stream->packet.num_rx_samps) {
                 // Detect timeout and return with current number of elements
-                timeoutRemaining -= static_cast<long>(zmq_stopwatch_intermediate(deadline));
-                if (timeoutRemaining <= 0) {
+                const long remaining_us = timeoutUs - static_cast<long>(zmq_stopwatch_intermediate(deadline));
+                if (remaining_us <= 0) {
                     // vrt_soapy_debug(std::string("readStream: timeout"));
                     break;
                 }
 
+                zmq_pollitem_t item = {stream->zmq_subscriber, 0, ZMQ_POLLIN, 0};
+                if (zmq_poll(&item, 1, static_cast<long>((remaining_us + 999) / 1000)) < 1) {
+                    continue;
+                }
                 if (zmq_recv(
                     stream->zmq_subscriber, stream->zmq_buffer,
-                    ZMQ_BUFFER_SIZE, ZMQ_NOBLOCK
+                    ZMQ_BUFFER_SIZE, ZMQ_DONTWAIT
                 ) < 1) {
                     continue;
                 }
