@@ -8,6 +8,7 @@
 #include <memory>
 #include <utility>
 #include <vector>
+#include <algorithm>
 #include <cstring>
 
 #define VRT_SOAPY_DEBUG
@@ -27,15 +28,19 @@ do {                                    \
 
 struct VrtStream {
     VrtStream(void *subscriber, std::string format) :
-    zmq_subscriber(subscriber), format(std::move(format)), cur_packet_idx(0)
+    zmq_subscriber(subscriber), format(std::move(format)), packet(), cur_packet_idx(0)
     {
         memset(zmq_buffer, 0, ZMQ_BUFFER_SIZE * sizeof(uint32_t));
         init_context(&vrt_context);
+        packet.channel_filt = 1;
     }
     void *zmq_subscriber;
     std::string format;
     context_type vrt_context;
     uint32_t zmq_buffer[ZMQ_BUFFER_SIZE];
+    // The packet in zmq_buffer and how far into it previous reads got. Kept across readStream()
+    // calls if they don't ask for all samples in the packet.
+    packet_type packet;
     size_t cur_packet_idx;
 };
 
@@ -55,29 +60,18 @@ void* create_zmq_subscriber(void* zmq_ctx, int port, const int hwm = 10000)
 };
 
 template<typename T>
-void iterate_packet_buffer(
-    VrtStream *stream,
-    void * const *buffer,
-    const packet_type &packet,
-    bool &start_rx,
-    unsigned long &cur_buff_idx,
-    const size_t numElems)
+void copy_samples(VrtStream *stream, void * const *buffer, size_t buff_idx, size_t n)
 {
-    int16_t re;
-    int16_t img;
-    auto *buff0 = static_cast<std::complex<T>*>(buffer[0]);
-    for (; stream->cur_packet_idx < packet.num_rx_samps; stream->cur_packet_idx++) {
-        memcpy(&re, (char*)&stream->zmq_buffer[packet.offset+stream->cur_packet_idx], sizeof(int16_t));
-        memcpy(&img, (char*)&stream->zmq_buffer[packet.offset+stream->cur_packet_idx]+sizeof(int16_t), sizeof(int16_t));
-        buff0[cur_buff_idx] = std::complex<T>(re, img);
-        cur_buff_idx++;
-
-        // reached max elements to return in this call
-        if (cur_buff_idx >= numElems) {
-            start_rx = false;
-            return;
-        }
+    auto *out = static_cast<std::complex<T>*>(buffer[0]) + buff_idx;
+    const uint32_t *in = &stream->zmq_buffer[stream->packet.offset + stream->cur_packet_idx];
+    for (size_t i = 0; i < n; i++) {
+        int16_t re;
+        int16_t img;
+        memcpy(&re, reinterpret_cast<const char*>(&in[i]), sizeof(int16_t));
+        memcpy(&img, reinterpret_cast<const char*>(&in[i]) + sizeof(int16_t), sizeof(int16_t));
+        out[i] = std::complex<T>(re, img);
     }
+    stream->cur_packet_idx += n;
 }
 
 class VrtDevice : public SoapySDR::Device {
@@ -206,66 +200,60 @@ class VrtDevice : public SoapySDR::Device {
     {
         flags = 0;
         timeNs = 0;
-        packet_type cur_packet = {};
-        cur_packet.data = false;
-        cur_packet.channel_filt = 1;
-        bool start_rx = true;
         size_t cur_buff_idx = 0;
         long timeoutRemaining = timeoutUs;
         auto deadline = zmq_stopwatch_start();
         auto *stream = reinterpret_cast<VrtStream*>(s);
 
-        while (start_rx) {
+        while (cur_buff_idx < numElems) {
             // TODO(Corne): Support multiple / selectable channels
 
-            // Detect if end of current packet reached (or none data packet) and reset
-            if (stream->cur_packet_idx+1 >= cur_packet.num_rx_samps) {
-                stream->cur_packet_idx = 0;
-            }
+            if (stream->cur_packet_idx >= stream->packet.num_rx_samps) {
+                // Detect timeout and return with current number of elements
+                timeoutRemaining -= static_cast<long>(zmq_stopwatch_intermediate(deadline));
+                if (timeoutRemaining <= 0) {
+                    // vrt_soapy_debug(std::string("readStream: timeout"));
+                    break;
+                }
 
-            // Detect timeout and return with current number of elements
-            timeoutRemaining -= static_cast<long>(zmq_stopwatch_intermediate(deadline));
-            if (timeoutRemaining <= 0) {
-                // vrt_soapy_debug(std::string("readStream: timeout"));
-                break;
-            }
-
-            // Receive next packet, noblock for timeout
-            if (stream->cur_packet_idx == 0) {
                 if (zmq_recv(
                     stream->zmq_subscriber, stream->zmq_buffer,
                     ZMQ_BUFFER_SIZE, ZMQ_NOBLOCK
                 ) < 1) {
                     continue;
                 }
+
+                stream->cur_packet_idx = 0;
+                stream->packet.num_rx_samps = 0;
+                if (!vrt_process(
+                    stream->zmq_buffer,
+                    sizeof(stream->zmq_buffer),
+                    &stream->vrt_context, &stream->packet)
+                ) {
+                    std::cerr << "VrtDevice received and invalid Vita49 packet" << std::endl;
+                    continue;
+                }
+                if (!stream->packet.data) {
+                    // vrt_soapy_debug(std::string("no data"));
+                    continue;
+                }
             }
 
-            if (!vrt_process(
-                stream->zmq_buffer,
-                sizeof(stream->zmq_buffer),
-                &stream->vrt_context, &cur_packet)
-            ) {
-                std::cerr << "VrtDevice received and invalid Vita49 packet" << std::endl;
-                continue;
-            }
-
-            if (not cur_packet.data) {
-                // vrt_soapy_debug(std::string("no data"));
-                continue;
-            }
-
-            // Go through the packets from the current sample (cur_packet_idx) until numElems reached or end of packet
+            size_t n = std::min<size_t>(
+                stream->packet.num_rx_samps - stream->cur_packet_idx,
+                numElems - cur_buff_idx);
             if (stream->format == SOAPY_SDR_CF32) {
-                iterate_packet_buffer<float>(stream, buffs, cur_packet, start_rx, cur_buff_idx, numElems);
+                copy_samples<float>(stream, buffs, cur_buff_idx, n);
             }
             else if (stream->format == SOAPY_SDR_CS16) {
-                iterate_packet_buffer<int16_t>(stream, buffs, cur_packet, start_rx, cur_buff_idx, numElems);
+                copy_samples<int16_t>(stream, buffs, cur_buff_idx, n);
             }
+            cur_buff_idx += n;
         }
 
         zmq_stopwatch_stop(deadline);
         // vrt_soapy_debug(std::string("readStream: ") << cur_buff_idx);
-        if (cur_packet.data && stream->cur_packet_idx+1 < cur_packet.num_rx_samps) {
+        if (stream->cur_packet_idx < stream->packet.num_rx_samps) {
             flags |= SOAPY_SDR_MORE_FRAGMENTS;
         }
         return static_cast<int>(cur_buff_idx);
