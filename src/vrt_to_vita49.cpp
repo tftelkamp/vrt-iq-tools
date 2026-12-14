@@ -54,6 +54,15 @@ static uint32_t parse_u32(const std::string& text, const char* name) {
     exit(EXIT_FAILURE);
 }
 
+// Same set of context fields, apart from the RF reference frequency offset.
+// vrt-iq-tools sources send the offset only while they measure it against
+// the PPS, and its coming and going is not a change of the context.
+static bool same_context_fields(struct vrt_context_indicators a, struct vrt_context_indicators b) {
+    a.rf_reference_frequency_offset = false;
+    b.rf_reference_frequency_offset = false;
+    return memcmp(&a, &b, sizeof a) == 0;
+}
+
 int main(int argc, char* argv[]) {
     std::string zmq_address, udp_address, interface_address, packing, rounding, tsi_name, tsm_name, profile;
     std::string stream_id_s, oui_s, info_class_s, packet_class_s, ctx_info_class_s, ctx_packet_class_s;
@@ -442,7 +451,7 @@ int main(int argc, char* argv[]) {
         }
 
         const bool changed = have_sent_ctx and
-                             (memcmp(&c.has, &last_sent.has, sizeof c.has) != 0 or c.sample_rate != last_sent.sample_rate or
+                             (not same_context_fields(c.has, last_sent.has) or c.sample_rate != last_sent.sample_rate or
                               c.bandwidth != last_sent.bandwidth or
                               c.rf_reference_frequency != last_sent.rf_reference_frequency or
                               c.if_reference_frequency != last_sent.if_reference_frequency or
@@ -547,7 +556,7 @@ int main(int argc, char* argv[]) {
                     const struct vrt_if_context& c = in.if_context;
                     const bool rate_changed = have_ctx and c.sample_rate != in_ctx.sample_rate;
                     const bool fields_changed =
-                        have_ctx and (memcmp(&c.has, &in_ctx.has, sizeof c.has) != 0 or rate_changed or
+                        have_ctx and (not same_context_fields(c.has, in_ctx.has) or rate_changed or
                                       c.bandwidth != in_ctx.bandwidth or
                                       c.rf_reference_frequency != in_ctx.rf_reference_frequency or
                                       c.if_reference_frequency != in_ctx.if_reference_frequency or

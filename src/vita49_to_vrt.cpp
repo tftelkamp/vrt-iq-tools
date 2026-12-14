@@ -39,6 +39,15 @@ static bool is_data_type(enum vrt_packet_type t) {
     return t == VRT_PT_IF_DATA_WITHOUT_STREAM_ID or t == VRT_PT_IF_DATA_WITH_STREAM_ID;
 }
 
+// Same set of context fields, apart from the RF reference frequency offset.
+// vrt-iq-tools sources send the offset only while they measure it against
+// the PPS, and its coming and going is not a change of the context.
+static bool same_context_fields(struct vrt_context_indicators a, struct vrt_context_indicators b) {
+    a.rf_reference_frequency_offset = false;
+    b.rf_reference_frequency_offset = false;
+    return memcmp(&a, &b, sizeof a) == 0;
+}
+
 int main(int argc, char* argv[]) {
     std::string bind_address, multicast, source;
     uint16_t    udp_port, instance, port;
@@ -290,7 +299,7 @@ int main(int argc, char* argv[]) {
                     n_in_ctx++;
                     const struct vrt_if_context& c = in.if_context;
                     if (have_ctx and (c.context_field_change_indicator or
-                                      memcmp(&c.has, &in_ctx.has, sizeof c.has) != 0 or
+                                      not same_context_fields(c.has, in_ctx.has) or
                                       c.sample_rate != in_ctx.sample_rate or c.bandwidth != in_ctx.bandwidth or
                                       c.rf_reference_frequency != in_ctx.rf_reference_frequency or
                                       c.gain.stage1 != in_ctx.gain.stage1 or c.gain.stage2 != in_ctx.gain.stage2 or
@@ -306,12 +315,16 @@ int main(int argc, char* argv[]) {
         merged.f     = c.f;    \
     }
                         TAKE(reference_point_identifier) TAKE(bandwidth) TAKE(if_reference_frequency)
-                        TAKE(rf_reference_frequency) TAKE(rf_reference_frequency_offset) TAKE(if_band_offset)
+                        TAKE(rf_reference_frequency) TAKE(if_band_offset)
                         TAKE(reference_level) TAKE(gain) TAKE(sample_rate) TAKE(timestamp_adjustment)
                         TAKE(timestamp_calibration_time) TAKE(temperature) TAKE(state_and_event_indicators)
                         TAKE(data_packet_payload_format)
 #undef TAKE
                     }
+                    // Except the RF frequency offset, which holds only while it is sent:
+                    // a stale measurement would be worse than none
+                    merged.has.rf_reference_frequency_offset = c.has.rf_reference_frequency_offset;
+                    merged.rf_reference_frequency_offset     = c.rf_reference_frequency_offset;
                     // A new sample rate invalidates the sample-counted time line
                     if (have_ctx and merged.sample_rate != in_ctx.sample_rate) {
                         restart_output();
