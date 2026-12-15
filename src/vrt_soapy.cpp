@@ -64,9 +64,9 @@ void copy_samples(VrtStream *stream, void * const *buffer, size_t buff_idx, size
 {
     auto *out = static_cast<std::complex<T>*>(buffer[0]) + buff_idx;
     const uint32_t *in = &stream->zmq_buffer[stream->packet.offset + stream->cur_packet_idx];
+    int16_t re;
+    int16_t img;
     for (size_t i = 0; i < n; i++) {
-        int16_t re;
-        int16_t img;
         memcpy(&re, reinterpret_cast<const char*>(&in[i]), sizeof(int16_t));
         memcpy(&img, reinterpret_cast<const char*>(&in[i]) + sizeof(int16_t), sizeof(int16_t));
         out[i] = std::complex<T>(re, img);
@@ -205,6 +205,7 @@ class VrtDevice : public SoapySDR::Device {
         size_t cur_buff_idx = 0;
         auto deadline = zmq_stopwatch_start();
         auto *stream = reinterpret_cast<VrtStream*>(s);
+        zmq_pollitem_t item = {stream->zmq_subscriber, 0, ZMQ_POLLIN, 0};
 
         while (cur_buff_idx < numElems) {
             // TODO(Corne): Support multiple / selectable channels
@@ -217,7 +218,6 @@ class VrtDevice : public SoapySDR::Device {
                     break;
                 }
 
-                zmq_pollitem_t item = {stream->zmq_subscriber, 0, ZMQ_POLLIN, 0};
                 if (zmq_poll(&item, 1, static_cast<long>((remaining_us + 999) / 1000)) < 1) {
                     continue;
                 }
