@@ -210,7 +210,7 @@ class VrtDevice : public SoapySDR::Device {
         while (cur_buff_idx < numElems) {
             // TODO(Corne): Support multiple / selectable channels
 
-            if (stream->cur_packet_idx >= stream->packet.num_rx_samps) {
+            if (stream->cur_packet_idx >= stream->packet.num_rx_samps || !stream->packet.data) {
                 // Detect timeout and return with current number of elements
                 const long remaining_us = timeoutUs - static_cast<long>(zmq_stopwatch_intermediate(deadline));
                 if (remaining_us <= 0) {
@@ -228,8 +228,6 @@ class VrtDevice : public SoapySDR::Device {
                     continue;
                 }
 
-                stream->cur_packet_idx = 0;
-                stream->packet.num_rx_samps = 0;
                 if (!vrt_process(
                     stream->zmq_buffer,
                     sizeof(stream->zmq_buffer),
@@ -242,6 +240,7 @@ class VrtDevice : public SoapySDR::Device {
                     // vrt_soapy_debug(std::string("no data"));
                     continue;
                 }
+                stream->cur_packet_idx = 0;
             }
 
             size_t n = std::min<size_t>(
