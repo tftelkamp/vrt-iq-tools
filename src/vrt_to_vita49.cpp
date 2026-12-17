@@ -32,6 +32,7 @@
 #include "vrt-tools.h"
 #include "vita49-packing.h"
 #include "difi.h"
+#include "packet-protection.h"
 
 namespace po = boost::program_options;
 
@@ -86,7 +87,8 @@ int main(int argc, char* argv[]) {
         ("help", "help message")
         ("profile", po::value<std::string>(&profile)->default_value("default"),
             "preset for the options below: 'default', 'spectralnet' to match the RT Logic SpectralNet "
-            "appliance (OUI 0x7C386C, classes 0x0008/0x2223, 12 bits, 448 samples, Stream ID 0, context "
+            "appliance (OUI 0x7C386C, a packet counter in place of the class codes of data packets, 12 bits, "
+            "448 samples or 444 with --packet-protection, Stream ID 0, context "
             "every 100 ms), or 'difi' for a DIFI 1.3 Basic Data Plane stream (OUI 0x6A621E, Information "
             "Class 0x0000, 4 to 16 bits, and the DIFI context fields). "
             "Options given explicitly override the profile")
@@ -100,6 +102,7 @@ int main(int argc, char* argv[]) {
         ("samples-per-packet", po::value<uint32_t>(&samples_per_packet), "complex samples per packet (overrides --mtu)")
         ("pad-bit-count", "report payload padding in the Class ID (otherwise a sample count without padding is chosen)")
         ("trailer", "add a trailer (valid data, reference lock, calibrated time, over-range, sample loss)")
+        ("packet-protection", "protect the data packets as an RT Logic SpectralNet does: two parity packets after every 40, so a receiver can repair one or two lost packets in a row. Sets the top bit of the Stream ID, which a SpectralNet needs")
         ("pace", "spread packets evenly in time (default)")
         ("no-pace", "send the packets of each input packet as a burst, without spreading them in time")
         // Context
@@ -150,21 +153,20 @@ int main(int argc, char* argv[]) {
     }
 
     // Profile: fills in options the user did not give
+    const bool protect       = vm.count("packet-protection") > 0;
+    bool       class_counter = false; // the class codes of data packets are a 32-bit packet counter
     if (profile == "spectralnet") {
         if (vm["bits"].defaulted())
             bits = 12;
         if (vm["packing"].defaulted())
             packing = "link";
         if (not vm.count("samples-per-packet"))
-            samples_per_packet = 448;
+            samples_per_packet = protect ? 444 : 448;
         if (not vm.count("stream-id"))
             stream_id_s = "0";
         if (vm["oui"].defaulted())
             oui_s = "0x7C386C";
-        if (vm["info-class"].defaulted())
-            info_class_s = "0x0008";
-        if (vm["packet-class"].defaulted())
-            packet_class_s = "0x2223";
+        class_counter = vm["info-class"].defaulted() and vm["packet-class"].defaulted();
         if (not vm.count("context-info-class"))
             ctx_info_class_s = "0";
         if (not vm.count("context-packet-class"))
@@ -228,6 +230,8 @@ int main(int argc, char* argv[]) {
             problem = "--trailer is not allowed";
         else if (report_pad)
             problem = "padding is not allowed, so neither is --pad-bit-count";
+        else if (protect)
+            problem = "--packet-protection is not allowed";
         else if (not with_class_id)
             problem = "the Class ID is mandatory";
         else if (context_interval > 0 and context_interval < DIFI_MIN_CONTEXT_INTERVAL_MS)
@@ -262,7 +266,8 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    const uint32_t out_stream_id    = stream_id_s.empty() ? (1u << channel) : parse_u32(stream_id_s, "stream-id");
+    const uint32_t out_stream_id    = (stream_id_s.empty() ? (1u << channel) : parse_u32(stream_id_s, "stream-id")) |
+                                   (protect ? PACKET_PROTECTION_STREAM_ID : 0);
     const uint32_t oui              = parse_u32(oui_s, "oui");
     const uint32_t info_class       = parse_u32(info_class_s, "info-class");
     const uint32_t packet_class     = parse_u32(packet_class_s, "packet-class");
@@ -280,7 +285,8 @@ int main(int argc, char* argv[]) {
 
     // Samples per packet
     const uint32_t header_words  = 1 + 1 + (with_class_id ? 2 : 0) + 1 + 2 + (with_trailer ? 1 : 0);
-    const int64_t  payload_words = ((int64_t)mtu - IP_UDP_OVERHEAD) / 4 - header_words;
+    const uint32_t overhead      = IP_UDP_OVERHEAD + (protect ? PACKET_PROTECTION_HEADER_BYTES : 0);
+    const int64_t  payload_words = ((int64_t)mtu - overhead) / 4 - header_words;
     unsigned       pad_bits      = 0;
     if (vm.count("samples-per-packet") or profile == "spectralnet") {
         if (samples_per_packet == 0) {
@@ -293,7 +299,7 @@ int main(int argc, char* argv[]) {
             return EXIT_FAILURE;
         }
         if ((int64_t)words > payload_words)
-            std::cerr << "# Warning: packets of " << (words + header_words) * 4 + IP_UDP_OVERHEAD
+            std::cerr << "# Warning: packets of " << (words + header_words) * 4 + overhead
                       << " bytes exceed the MTU of " << mtu << " and will be fragmented." << std::endl;
     } else {
         if (payload_words < 1) {
@@ -422,6 +428,7 @@ int main(int argc, char* argv[]) {
     uint64_t           sent_samples = 0; // samples sent since the anchor
     bool               loss_pending = false;
     uint8_t            data_count = 0, ctx_count = 0;
+    uint32_t           data_total = 0; // data packets sent, modulo 2^32
 
     uint64_t n_in = 0, n_lost = 0, n_discont = 0, n_out = 0, n_ctx = 0, n_samples = 0, n_clipped = 0,
              n_send_err = 0, n_bytes = 0, n_cut = 0;
@@ -440,15 +447,16 @@ int main(int argc, char* argv[]) {
         return (uint32_t)t.seconds;
     };
 
-    auto send_buffer = [&](const uint32_t* buf, int32_t words) {
-        if (sendto(sock, buf, (size_t)words * 4, 0, (struct sockaddr*)&dest, sizeof dest) < 0) {
+    auto send_buffer = [&](const void* buf, size_t bytes) {
+        if (sendto(sock, buf, bytes, 0, (struct sockaddr*)&dest, sizeof dest) < 0) {
             if (n_send_err++ < 10)
                 perror("sendto");
         } else {
-            n_bytes += (uint64_t)words * 4;
-            upd_bytes += (uint64_t)words * 4;
+            n_bytes += bytes;
+            upd_bytes += bytes;
         }
     };
+    packet_protection_encoder protection(send_buffer);
 
     auto send_context = [&](const struct vrt_time_ps& t) {
         struct vrt_packet pc;
@@ -567,7 +575,7 @@ int main(int argc, char* argv[]) {
             cif[0]       = (uint8_t)((cif[0] & 0x7F) | (differs ? 0x80 : 0));
             memcpy(last_difi_ctx, ctxbuf, sizeof last_difi_ctx);
         }
-        send_buffer(ctxbuf, rv);
+        send_buffer(ctxbuf, (size_t)rv * 4);
         ctx_count = (ctx_count + 1) % 16;
         last_sent     = c;
         have_sent_ctx = true;
@@ -598,8 +606,8 @@ int main(int argc, char* argv[]) {
         p.fields.stream_id                    = out_stream_id;
         p.header.has.class_id                 = with_class_id;
         p.fields.class_id.oui                 = oui;
-        p.fields.class_id.information_class_code = (uint16_t)info_class;
-        p.fields.class_id.packet_class_code   = (uint16_t)packet_class;
+        p.fields.class_id.information_class_code = (uint16_t)(class_counter ? data_total >> 16 : info_class);
+        p.fields.class_id.packet_class_code   = (uint16_t)(class_counter ? data_total : packet_class);
         const struct vrt_time_ps t            = vrt_time_add_samples(anchor_time, sent_samples, in_ctx.sample_rate);
         p.fields.integer_seconds_timestamp    = out_seconds(t);
         p.fields.fractional_seconds_timestamp = t.frac_ps;
@@ -640,10 +648,14 @@ int main(int argc, char* argv[]) {
                     std::this_thread::sleep_until(next_send);
                 next_send += std::chrono::nanoseconds((int64_t)(1e9 * (double)n / in_ctx.sample_rate / PACE_SPEED));
             }
-            send_buffer(outbuf, rv);
+            if (protect)
+                protection.data_packet((const uint8_t*)outbuf, (size_t)rv * 4);
+            else
+                send_buffer(outbuf, (size_t)rv * 4);
             loss_pending = false;
         }
         data_count = (data_count + 1) % 16;
+        data_total++;
         n_out++;
         upd_packets++;
         sent_samples += n;
@@ -801,6 +813,9 @@ int main(int argc, char* argv[]) {
                                    "%llu samples clipped") %
                          n_out % n_ctx % n_bytes % n_send_err % n_clipped
                   << std::endl;
+        if (protect)
+            std::cout << boost::format("# Packet protection: %llu parity packets sent") % protection.n_parity
+                      << std::endl;
         if (n_cut)
             std::cout << "# Dropped " << n_cut << " samples at gaps, where DIFI allows no padding" << std::endl;
     }
