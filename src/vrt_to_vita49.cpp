@@ -6,11 +6,14 @@
 // Send a vrt-iq-tools stream as a standard VITA 49.0 stream over UDP: 16-bit
 // ci16_le samples are reduced to 1 to 16 bits per component, packed
 // big-endian, and split into packets that fit the network MTU. The reverse of
-// vita49_to_vrt.
+// vita49_to_vrt. With --profile difi the stream is a DIFI 1.3 (IEEE-ISTO Std
+// 4900) Basic Data Plane stream.
 
 #include <boost/format.hpp>
 #include <boost/program_options.hpp>
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstring>
@@ -28,6 +31,7 @@
 // VRT tools functions
 #include "vrt-tools.h"
 #include "vita49-packing.h"
+#include "difi.h"
 
 namespace po = boost::program_options;
 
@@ -36,6 +40,10 @@ void sig_int_handler(int) { stop_signal_called = true; }
 
 // Seconds from the GPS epoch (1980-01-06) to the Unix epoch, without leap seconds
 #define GPS_UNIX_OFFSET 315964800LL
+
+// Packets are spread slightly faster than real time, to catch up after a delay
+// and when the clock of the source runs faster than ours
+#define PACE_SPEED 1.05
 
 // IPv4 + UDP header bytes, subtracted from the MTU
 #define IP_UDP_OVERHEAD 28
@@ -69,16 +77,18 @@ int main(int argc, char* argv[]) {
     uint16_t    port, instance, udp_port;
     uint32_t    channel, bits, mtu, samples_per_packet = 0, context_interval;
     int         hwm, ttl, leap_seconds;
-    double      gain_db, bandwidth_override = 0, rf_freq_override = 0;
+    double      gain_db, bandwidth_override = 0, rf_freq_override = 0, reference_level_override = 0;
+    uint32_t    reference_point = 0;
 
     po::options_description desc("Allowed options");
     // clang-format off
     desc.add_options()
         ("help", "help message")
         ("profile", po::value<std::string>(&profile)->default_value("default"),
-            "preset for the options below: 'default', or 'spectralnet' to match the RT Logic SpectralNet "
+            "preset for the options below: 'default', 'spectralnet' to match the RT Logic SpectralNet "
             "appliance (OUI 0x7C386C, classes 0x0008/0x2223, 12 bits, 448 samples, Stream ID 0, context "
-            "every 100 ms). "
+            "every 100 ms), or 'difi' for a DIFI 1.3 Basic Data Plane stream (OUI 0x6A621E, Information "
+            "Class 0x0000, 4 to 16 bits, and the DIFI context fields). "
             "Options given explicitly override the profile")
         // Samples
         ("bits", po::value<uint32_t>(&bits)->default_value(16), "output bits per I or Q component (1 to 16)")
@@ -90,10 +100,13 @@ int main(int argc, char* argv[]) {
         ("samples-per-packet", po::value<uint32_t>(&samples_per_packet), "complex samples per packet (overrides --mtu)")
         ("pad-bit-count", "report payload padding in the Class ID (otherwise a sample count without padding is chosen)")
         ("trailer", "add a trailer (valid data, reference lock, calibrated time, over-range, sample loss)")
-        ("pace", "spread packets evenly in time instead of sending each input packet as a burst")
+        ("pace", "spread packets evenly in time (default)")
+        ("no-pace", "send the packets of each input packet as a burst, without spreading them in time")
         // Context
         ("bandwidth", po::value<double>(&bandwidth_override), "bandwidth in Hz to report (default: the input's, but no more than the sample rate)")
         ("rf-freq", po::value<double>(&rf_freq_override), "RF reference frequency in Hz to report instead of the input's")
+        ("reference-level", po::value<double>(&reference_level_override), "Reference Level in dBm to report: the input power of a full-scale sine wave in the outgoing samples")
+        ("reference-point", po::value<uint32_t>(&reference_point), "Reference Point Identifier to report (DIFI: 75 RF, 100 IF, 25 antenna feed, 15 air interface; its default is 75)")
         // Time
         ("tsi", po::value<std::string>(&tsi_name)->default_value("other"), "integer timestamp type: other, utc or gps")
         ("gps-leap-seconds", po::value<int>(&leap_seconds)->default_value(18), "GPS-UTC offset for --tsi gps")
@@ -162,6 +175,11 @@ int main(int argc, char* argv[]) {
             tsm_name = "coarse";
         if (vm["context-interval"].defaulted())
             context_interval = 100;
+    } else if (profile == "difi") {
+        if (not vm.count("context-packet-class"))
+            ctx_packet_class_s = "0x0001";
+        if (vm["oui"].defaulted())
+            oui_s = "0x6A621E";
     } else if (profile != "default") {
         std::cerr << "Unknown profile: " << profile << std::endl;
         return EXIT_FAILURE;
@@ -171,10 +189,13 @@ int main(int argc, char* argv[]) {
     const bool stats         = vm.count("stats") > 0;
     const bool report_pad    = vm.count("pad-bit-count") > 0;
     const bool with_trailer  = vm.count("trailer") > 0;
-    const bool pace          = vm.count("pace") > 0;
+    const bool pace          = vm.count("no-pace") == 0;
     const bool with_class_id = vm.count("no-class-id") == 0;
     const bool set_bandwidth = vm.count("bandwidth") > 0;
     const bool set_rf_freq   = vm.count("rf-freq") > 0;
+    const bool set_ref_level = vm.count("reference-level") > 0;
+    const bool set_ref_point = vm.count("reference-point") > 0;
+    const bool difi          = profile == "difi";
     if (set_bandwidth and bandwidth_override < 0) {
         std::cerr << "--bandwidth must not be negative." << std::endl;
         return EXIT_FAILURE;
@@ -195,6 +216,30 @@ int main(int argc, char* argv[]) {
     if (rounding != "round" and rounding != "truncate") {
         std::cerr << "--rounding must be round or truncate." << std::endl;
         return EXIT_FAILURE;
+    }
+    if (difi) {
+        // What the DIFI standard fixes cannot be overridden
+        const char* problem = nullptr;
+        if (bits < 4)
+            problem = "--bits must be 4 to 16";
+        else if (packing != "link")
+            problem = "--packing must be link";
+        else if (with_trailer)
+            problem = "--trailer is not allowed";
+        else if (report_pad)
+            problem = "padding is not allowed, so neither is --pad-bit-count";
+        else if (not with_class_id)
+            problem = "the Class ID is mandatory";
+        else if (context_interval > 0 and context_interval < DIFI_MIN_CONTEXT_INTERVAL_MS)
+            problem = "--context-interval must be at least 50 ms";
+        else if (set_ref_point and reference_point != DIFI_REFERENCE_POINT_AIR and
+                 reference_point != DIFI_REFERENCE_POINT_FEED and reference_point != DIFI_REFERENCE_POINT_RF and
+                 reference_point != DIFI_REFERENCE_POINT_IF)
+            problem = "--reference-point must be 15, 25, 75 or 100";
+        if (problem) {
+            std::cerr << "DIFI: " << problem << "." << std::endl;
+            return EXIT_FAILURE;
+        }
     }
     enum vrt_tsi out_tsi;
     if (tsi_name == "other")
@@ -278,6 +323,18 @@ int main(int argc, char* argv[]) {
         samples_per_packet = best;
         vita49_words_for(2 * (size_t)samples_per_packet, layout, &pad_bits);
     }
+    const uint32_t granularity = difi ? difi_sample_granularity(bits) : 1;
+    if (samples_per_packet % granularity) {
+        std::cerr << boost::format("DIFI: %u-bit samples need a multiple of %u samples per packet.") % bits %
+                         granularity
+                  << std::endl;
+        return EXIT_FAILURE;
+    }
+    if (difi and (vita49_words_for(2 * (size_t)samples_per_packet, layout, nullptr) + header_words) * 4 +
+                         IP_UDP_OVERHEAD > DIFI_MAX_IP_PACKET) {
+        std::cerr << "DIFI: packets must not be larger than " << DIFI_MAX_IP_PACKET << " bytes." << std::endl;
+        return EXIT_FAILURE;
+    }
     if (pad_bits >= layout.field_bits and not (report_pad and with_class_id))
         std::cerr << "# Warning: " << pad_bits << " pad bits per packet and no Pad Bit Count; "
                   << "a receiver may decode extra samples. Use --pad-bit-count." << std::endl;
@@ -334,9 +391,9 @@ int main(int argc, char* argv[]) {
     setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
 
     std::signal(SIGINT, &sig_int_handler);
-    std::cout << boost::format("Reading VRT channel %u from %s, sending VITA 49.0 to %s:%u: %u-bit %s-efficient, "
+    std::cout << boost::format("Reading VRT channel %u from %s, sending %s to %s:%u: %u-bit %s-efficient, "
                                "%u samples per packet (%u pad bits), Stream ID 0x%08x. Press Ctrl + C to stop.") %
-                     channel % connect_string % udp_address % udp_port % bits % packing % samples_per_packet %
+                     channel % connect_string % (difi ? "DIFI" : "VITA 49.0") % udp_address % udp_port % bits % packing % samples_per_packet %
                      pad_bits % out_stream_id
               << std::endl;
 
@@ -344,6 +401,7 @@ int main(int argc, char* argv[]) {
     static uint32_t       zbuf[ZMQ_BUFFER_SIZE];
     static uint32_t       ctxbuf[ZMQ_BUFFER_SIZE];
     static uint32_t       outbuf[MAX_OUT_WORDS];
+    uint32_t              last_difi_ctx[DIFI_CONTEXT_WORDS] = {};
     std::vector<uint32_t> payload(MAX_OUT_WORDS);
     std::vector<int32_t>  fifo;    // reduced I/Q items waiting to be sent
     std::vector<uint8_t>  fifo_clip; // per sample: a component clipped
@@ -351,6 +409,10 @@ int main(int argc, char* argv[]) {
 
     struct vrt_if_context in_ctx = {};
     bool                  have_ctx = false, input_ok = true, warned_input = false, warned_bandwidth = false;
+    bool                  warned_hz = false, warned_level = false;
+    bool                  ctx_pending = false; // DIFI: a context to send with the next data packet
+    // Events reported by the source since the last outgoing context packet
+    bool                  over_range = false, sample_loss = false;
     struct vrt_if_context last_sent = {};
     bool                  have_sent_ctx = false;
     struct vrt_time_ps    last_in_ctx_time = {};
@@ -362,12 +424,13 @@ int main(int argc, char* argv[]) {
     uint8_t            data_count = 0, ctx_count = 0;
 
     uint64_t n_in = 0, n_lost = 0, n_discont = 0, n_out = 0, n_ctx = 0, n_samples = 0, n_clipped = 0,
-             n_send_err = 0, n_bytes = 0;
+             n_send_err = 0, n_bytes = 0, n_cut = 0;
 
     auto start_time   = std::chrono::steady_clock::now();
     auto last_context = start_time;
     auto last_update  = start_time;
     auto next_send    = start_time;
+    bool waited       = true; // there was no input waiting since the last data packet
     uint64_t upd_samples = 0, upd_clipped = 0, upd_bytes = 0, upd_packets = 0;
 
     // Integer-seconds timestamp in the requested TSI
@@ -408,6 +471,8 @@ int main(int argc, char* argv[]) {
         c.has.gps_ascii                 = false;
         c.has.context_association_lists = false;
         c.has.data_packet_payload_format = true;
+        c.state_and_event_indicators.over_range  = c.state_and_event_indicators.has.over_range and over_range;
+        c.state_and_event_indicators.sample_loss = c.state_and_event_indicators.has.sample_loss and sample_loss;
 
         // Bandwidth is the usable spectrum of the stream (VITA 49.0 Rule
         // 7.1.5.4-1), which a complex stream cannot have more of than its
@@ -429,6 +494,13 @@ int main(int argc, char* argv[]) {
             c.has.rf_reference_frequency = true;
             c.rf_reference_frequency     = rf_freq_override;
         }
+        // The calibration time is in the same time scale as the timestamps
+        if (out_tsi == VRT_TSI_GPS and c.has.timestamp_calibration_time and c.timestamp_calibration_time != 0)
+            c.timestamp_calibration_time = out_seconds({(int64_t)c.timestamp_calibration_time, 0});
+        if (set_ref_point) {
+            c.has.reference_point_identifier = true;
+            c.reference_point_identifier     = reference_point;
+        }
         struct vrt_data_packet_payload_format& f = c.data_packet_payload_format;
         f.packing_method          = layout.link_efficient ? VRT_PM_LINK_EFFICIENT : VRT_PM_PROCESSING_EFFICIENT;
         f.real_or_complex         = VRT_ROC_COMPLEX_CARTESIAN;
@@ -443,11 +515,32 @@ int main(int argc, char* argv[]) {
         // Digital gain: a weaker input now reaches full scale
         if (c.has.reference_level)
             c.reference_level -= (float)gain_db;
+        if (set_ref_level) {
+            c.has.reference_level = true;
+            c.reference_level     = (float)reference_level_override;
+        }
         if (c.has.gain and gain_db != 0) {
             if (c.gain.stage1 != 0)
                 c.gain.stage2 += (float)gain_db;
             else
                 c.gain.stage1 += (float)gain_db; // libvrt: stage 2 alone is not allowed
+        }
+
+        if (difi) {
+            if (not c.has.reference_level and not warned_level) {
+                std::cerr << "# The input has no Reference Level, which DIFI requires; sending 0 dBm "
+                             "(use --reference-level to set it)." << std::endl;
+                warned_level = true;
+            }
+            const double rate = c.sample_rate, freq = c.rf_reference_frequency;
+            difi_set_context_fields(&c);
+            if (not warned_hz and (c.sample_rate != rate or c.rf_reference_frequency != freq)) {
+                std::cerr << boost::format("# DIFI has whole Hz only: sending sample rate %.0f for %.6f and RF "
+                                           "frequency %.0f for %.6f.") %
+                                 c.sample_rate % rate % c.rf_reference_frequency % freq
+                          << std::endl;
+                warned_hz = true;
+            }
         }
 
         const bool changed = have_sent_ctx and
@@ -465,15 +558,33 @@ int main(int argc, char* argv[]) {
             fprintf(stderr, "Failed to write context packet: %s\n", vrt_string_error(rv));
             return;
         }
+        if (difi) {
+            // The change indicator compares with the last packet sent, over all fields
+            const bool differs = not have_sent_ctx or
+                                 memcmp(ctxbuf + DIFI_CONTEXT_FIELDS_WORD, last_difi_ctx + DIFI_CONTEXT_FIELDS_WORD,
+                                        (DIFI_CONTEXT_WORDS - DIFI_CONTEXT_FIELDS_WORD) * 4) != 0;
+            uint8_t* cif = (uint8_t*)&ctxbuf[DIFI_CONTEXT_FIELDS_WORD - 1];
+            cif[0]       = (uint8_t)((cif[0] & 0x7F) | (differs ? 0x80 : 0));
+            memcpy(last_difi_ctx, ctxbuf, sizeof last_difi_ctx);
+        }
         send_buffer(ctxbuf, rv);
         ctx_count = (ctx_count + 1) % 16;
         last_sent     = c;
         have_sent_ctx = true;
+        over_range    = false;
+        sample_loss   = false;
         n_ctx++;
     };
 
     // Send the first n samples of the fifo as one data packet
     auto send_data = [&](size_t n) {
+        // DIFI: a new context has the timestamp of the first data packet it applies to
+        if (ctx_pending) {
+            ctx_pending  = false;
+            last_context = std::chrono::steady_clock::now();
+            send_context(vrt_time_add_samples(anchor_time, sent_samples, in_ctx.sample_rate));
+        }
+
         unsigned pb    = 0;
         size_t   words = vita49_pack_items(fifo.data(), 2 * n, layout, payload.data(), payload.size(), &pb);
 
@@ -525,12 +636,9 @@ int main(int argc, char* argv[]) {
             if (report_pad and pb)
                 vita49_set_pad_bit_count((uint8_t*)outbuf, (size_t)rv * 4, pb);
             if (pace) {
-                const auto now = std::chrono::steady_clock::now();
-                if (next_send > now)
+                if (next_send > std::chrono::steady_clock::now())
                     std::this_thread::sleep_until(next_send);
-                else if (now - next_send > std::chrono::milliseconds(50))
-                    next_send = now; // too far behind: resynchronize
-                next_send += std::chrono::nanoseconds((int64_t)(1e9 * (double)n / in_ctx.sample_rate));
+                next_send += std::chrono::nanoseconds((int64_t)(1e9 * (double)n / in_ctx.sample_rate / PACE_SPEED));
             }
             send_buffer(outbuf, rv);
             loss_pending = false;
@@ -543,8 +651,23 @@ int main(int argc, char* argv[]) {
         fifo_clip.erase(fifo_clip.begin(), fifo_clip.begin() + (ptrdiff_t)n);
     };
 
+    // Send what is left before a gap or a rate change as a short packet. DIFI
+    // does not allow padding, so the last few samples may have to go.
+    auto flush = [&]() {
+        const size_t n = fifo.size() / 2;
+        n_cut += n % granularity;
+        if (n >= granularity)
+            send_data(n - n % granularity);
+        fifo.clear();
+        fifo_clip.clear();
+    };
+
     while (not stop_signal_called) {
-        int        len = zmq_recv(sub, zbuf, sizeof zbuf, 0);
+        int len = zmq_recv(sub, zbuf, sizeof zbuf, ZMQ_DONTWAIT);
+        if (len < 0 and errno == EAGAIN) {
+            waited = true;
+            len    = zmq_recv(sub, zbuf, sizeof zbuf, 0);
+        }
         const auto now = std::chrono::steady_clock::now();
 
         if (len >= 4 and vrt_process(zbuf, (uint32_t)(len / 4), &vrt_context, &vrt_packet)) {
@@ -564,12 +687,16 @@ int main(int argc, char* argv[]) {
                                       c.reference_level != in_ctx.reference_level);
                     // Samples still waiting belong to the old sample rate
                     if (rate_changed and have_anchor) {
-                        if (not fifo.empty())
-                            send_data(fifo.size() / 2);
+                        flush();
                         have_anchor = false;
                     }
                     in_ctx           = c;
                     have_ctx         = true;
+                    if (c.has.state_and_event_indicators) {
+                        const struct vrt_state_and_event& se = c.state_and_event_indicators;
+                        over_range  = over_range or (se.has.over_range and se.over_range);
+                        sample_loss = sample_loss or (se.has.sample_loss and se.sample_loss);
+                    }
                     last_in_ctx_time = {(int64_t)in.fields.integer_seconds_timestamp,
                                         in.fields.fractional_seconds_timestamp};
                     input_ok         = true;
@@ -585,8 +712,12 @@ int main(int argc, char* argv[]) {
                         input_ok = false;
                     // Send straight away when something changed
                     if (not have_sent_ctx or in_ctx.context_field_change_indicator or fields_changed) {
-                        send_context(last_in_ctx_time);
-                        last_context = now;
+                        if (difi) {
+                            ctx_pending = true; // goes out with the next data packet
+                        } else {
+                            send_context(last_in_ctx_time);
+                            last_context = now;
+                        }
                     }
                 }
             } else if (vrt_packet.data and have_ctx and input_ok) {
@@ -605,8 +736,7 @@ int main(int argc, char* argv[]) {
                     if (jump)
                         n_discont++;
                     if (jump or vrt_packet.lost_frame) {
-                        if (not fifo.empty())
-                            send_data(fifo.size() / 2); // short packet, keeps every sample
+                        flush();
                         have_anchor  = false;
                         loss_pending = true;
                     }
@@ -633,6 +763,11 @@ int main(int argc, char* argv[]) {
                 n_samples += nsamp;
                 upd_samples += nsamp;
 
+                // Keep to the schedule while input is waiting, so a late packet is made up for.
+                // When the input has run dry, start again from now, instead of sending a burst.
+                if (waited)
+                    next_send = std::max(next_send, std::chrono::steady_clock::now());
+                waited = false;
                 while (fifo.size() / 2 >= samples_per_packet)
                     send_data(samples_per_packet);
             }
@@ -666,6 +801,8 @@ int main(int argc, char* argv[]) {
                                    "%llu samples clipped") %
                          n_out % n_ctx % n_bytes % n_send_err % n_clipped
                   << std::endl;
+        if (n_cut)
+            std::cout << "# Dropped " << n_cut << " samples at gaps, where DIFI allows no padding" << std::endl;
     }
 
     close(sock);

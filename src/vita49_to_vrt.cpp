@@ -5,11 +5,13 @@
 //
 // Receive a VITA 49.0 stream over UDP from another vendor's device and
 // republish it as a vrt-iq-tools stream: 16-bit ci16_le samples in data
-// packets of VRT_SAMPLES_PER_PACKET samples, on ZMQ.
+// packets of VRT_SAMPLES_PER_PACKET samples, on ZMQ. DIFI streams are
+// recognized by their OUI.
 
 #include <boost/format.hpp>
 #include <boost/program_options.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstring>
@@ -26,6 +28,7 @@
 // VRT tools functions
 #include "vrt-tools.h"
 #include "vita49-packing.h"
+#include "difi.h"
 
 namespace po = boost::program_options;
 
@@ -34,6 +37,9 @@ void sig_int_handler(int) { stop_signal_called = true; }
 
 // Seconds from the GPS epoch (1980-01-06) to the Unix epoch, without leap seconds
 #define GPS_UNIX_OFFSET 315964800LL
+
+// Longest gap that --zero-fill fills: 1 s
+#define MAX_FILL_PS 1000000000000LL
 
 static bool is_data_type(enum vrt_packet_type t) {
     return t == VRT_PT_IF_DATA_WITHOUT_STREAM_ID or t == VRT_PT_IF_DATA_WITH_STREAM_ID;
@@ -54,6 +60,7 @@ int main(int argc, char* argv[]) {
     uint32_t    channel, rcvbuf;
     int         hwm, leap_seconds;
     uint64_t    stream_id_filter = 0;
+    double      tolerance_us;
 
     po::options_description desc("Allowed options");
     // clang-format off
@@ -66,6 +73,9 @@ int main(int argc, char* argv[]) {
         ("stream-id", po::value<uint64_t>(&stream_id_filter), "incoming Stream ID to convert (default: the first one seen)")
         ("channel", po::value<uint32_t>(&channel)->default_value(0), "output channel (Stream ID 1<<channel)")
         ("gps-leap-seconds", po::value<int>(&leap_seconds)->default_value(18), "GPS-UTC offset, used when the stream has GPS timestamps")
+        ("timestamp-tolerance", po::value<double>(&tolerance_us)->default_value(2), "timestamp deviation in us that is not taken as a gap, for sources with coarse timestamps; half a sample is always allowed")
+        ("ignore-timestamps", "ignore the incoming timestamps: start at the host clock and count samples")
+        ("zero-fill", "replace lost samples by zeros, so the output has no gaps (up to 1 s per gap), and report them with the sample loss indicator")
         ("rcvbuf", po::value<uint32_t>(&rcvbuf)->default_value(32u << 20), "UDP receive buffer size in bytes")
         ("progress", "periodically display short-term bandwidth")
         ("stats", "show statistics on exit")
@@ -86,6 +96,7 @@ int main(int argc, char* argv[]) {
                      "vrt-iq-tools stream with " << VRT_SAMPLES_PER_PACKET << " samples per packet. "
                      "Samples are MSB-aligned, so\n"
                      "a full-scale input stays full scale and the Reference Level still holds.\n"
+                     "DIFI data and context packets are recognized by their OUI.\n"
                   << std::endl;
         return ~0;
     }
@@ -94,7 +105,13 @@ int main(int argc, char* argv[]) {
     const bool stats                  = vm.count("stats") > 0;
     const bool continue_on_bad_packet = vm.count("continue") > 0;
     const bool filter_stream          = vm.count("stream-id") > 0;
+    const bool ignore_timestamps      = vm.count("ignore-timestamps") > 0;
+    const bool zero_fill              = vm.count("zero-fill") > 0;
 
+    if (not(tolerance_us >= 0 and tolerance_us <= 1e6)) {
+        std::cerr << "--timestamp-tolerance must be 0 to 1000000 us." << std::endl;
+        return EXIT_FAILURE;
+    }
     if (channel >= 32) {
         std::cerr << "Channel must be below 32." << std::endl;
         return EXIT_FAILURE;
@@ -183,15 +200,20 @@ int main(int argc, char* argv[]) {
     struct vita49_layout  layout      = {};
     enum vrt_tsi          in_tsi      = VRT_TSI_NONE;
     int                   expect_count = -1;
+    size_t                last_samps  = 0; // samples in the last data packet
     bool                  have_anchor   = false;
     struct vrt_time_ps    anchor_time   = {}; // time of sample 'anchor' samples ago
     uint64_t              since_anchor  = 0;  // samples received since anchor_time
     bool                  ctx_dirty   = false;
+    // Events reported by the source since the last outgoing context packet
+    bool                  over_range = false, sample_loss = false;
     bool                  warned_format = false, warned_tsf = false, warned_rate = false;
+    bool                  reported_difi = false;
 
     // Statistics
     uint64_t n_in_data = 0, n_in_ctx = 0, n_invalid = 0, n_other = 0, n_lost = 0, n_discont = 0,
-             n_no_ctx = 0, n_out = 0, n_samples = 0, n_dropped_samples = 0;
+             n_no_ctx = 0, n_out = 0, n_samples = 0, n_dropped_samples = 0, n_filled = 0, n_fills = 0, n_late = 0;
+    int64_t  max_deviation = 0; // largest timestamp deviation not taken as a gap, in ps
 
     auto start_time        = std::chrono::steady_clock::now();
     auto last_context      = start_time;
@@ -234,11 +256,30 @@ int main(int argc, char* argv[]) {
         pc.if_context.temperature         = c.temperature;
         pc.if_context.timestamp_adjustment       = c.has.timestamp_adjustment ? c.timestamp_adjustment : 0;
         pc.if_context.timestamp_calibration_time = c.has.timestamp_calibration_time ? c.timestamp_calibration_time : 0;
+        // The calibration time is in the same time scale as the timestamps
+        if (in_tsi == VRT_TSI_GPS and pc.if_context.timestamp_calibration_time != 0)
+            pc.if_context.timestamp_calibration_time += (uint32_t)(GPS_UNIX_OFFSET - leap_seconds);
         const struct vrt_state_and_event& se = c.state_and_event_indicators;
         pc.if_context.state_and_event_indicators.reference_lock =
             c.has.state_and_event_indicators and se.has.reference_lock and se.reference_lock;
         pc.if_context.state_and_event_indicators.calibrated_time =
             c.has.state_and_event_indicators and se.has.calibrated_time and se.calibrated_time;
+        // Only present if the source reports them
+        if (c.has.state_and_event_indicators) {
+            struct vrt_state_and_event& out = pc.if_context.state_and_event_indicators;
+            out.has.agc_or_mgc          = se.has.agc_or_mgc;
+            out.agc_or_mgc              = se.agc_or_mgc;
+            out.has.spectral_inversion  = se.has.spectral_inversion;
+            out.spectral_inversion      = se.spectral_inversion;
+            out.has.over_range          = se.has.over_range;
+            out.over_range              = se.has.over_range and over_range;
+            out.has.sample_loss         = se.has.sample_loss;
+            out.sample_loss             = se.has.sample_loss and sample_loss;
+        }
+        if (zero_fill) {
+            pc.if_context.state_and_event_indicators.has.sample_loss = true;
+            pc.if_context.state_and_event_indicators.sample_loss     = sample_loss;
+        }
 
         pc.header.packet_count = vrt_next_context_count(pc.fields.stream_id);
         uint32_t buffer[SIZE];
@@ -248,7 +289,41 @@ int main(int argc, char* argv[]) {
             return;
         }
         zmq_send(zmq_out, buffer, rv * 4, 0);
-        ctx_dirty = false;
+        ctx_dirty   = false;
+        over_range  = false;
+        sample_loss = false;
+    };
+
+    // Append n samples to the output, or zeros if iq is null, and send full packets
+    auto output_samples = [&](const int16_t* iq, uint64_t n, double rate) {
+        for (uint64_t i = 0; i < n; i++) {
+            if (out_fill == 0)
+                out_time = vrt_time_add_samples(anchor_time, since_anchor + i, rate);
+            vita49_put_ci16_le((uint8_t*)&out_body[out_fill], iq ? iq[2 * i] : 0, iq ? iq[2 * i + 1] : 0);
+            out_fill++;
+            if (out_fill == VRT_SAMPLES_PER_PACKET) {
+                p.header.packet_count                 = (uint8_t)(out_count % 16);
+                p.fields.integer_seconds_timestamp    = (uint32_t)out_time.seconds;
+                p.fields.fractional_seconds_timestamp = out_time.frac_ps;
+                zmq_msg_t msg;
+                zmq_msg_init_size(&msg, SIZE * 4);
+                int32_t wrv = vrt_write_packet(&p, zmq_msg_data(&msg), SIZE, true);
+                if (wrv < 0) {
+                    fprintf(stderr, "Failed to write data packet: %s\n", vrt_string_error(wrv));
+                    zmq_msg_close(&msg);
+                } else {
+                    zmq_msg_send(&msg, zmq_out, 0);
+                    zmq_msg_close(&msg);
+                }
+                if (progress)
+                    show_progress_stats(std::chrono::steady_clock::now(), &last_update, &last_update_samps,
+                                        out_body.data(), VRT_SAMPLES_PER_PACKET, channel);
+                out_count++;
+                n_out++;
+                out_fill = 0;
+            }
+        }
+        since_anchor += n;
     };
 
     // Convert an incoming timestamp to the Unix-based time vrt-iq-tools uses
@@ -259,14 +334,43 @@ int main(int argc, char* argv[]) {
         return t;
     };
 
+    // Time of an incoming packet. Returns false if it has no absolute time.
+    auto packet_time = [&](const struct vrt_packet& in, double rate, struct vrt_time_ps* t) {
+        if (ignore_timestamps or in.header.tsi == VRT_TSI_NONE)
+            return false;
+        if (in.header.tsf == VRT_TSF_REAL_TIME) {
+            *t = to_unix(in.fields.integer_seconds_timestamp, in.fields.fractional_seconds_timestamp);
+            return true;
+        }
+        if (in.header.tsf == VRT_TSF_SAMPLE_COUNT and rate > 0) {
+            // Samples since the integer second
+            *t = vrt_time_add_samples(to_unix(in.fields.integer_seconds_timestamp, 0),
+                                      in.fields.fractional_seconds_timestamp, rate);
+            return true;
+        }
+        return false;
+    };
+
     while (not stop_signal_called) {
         struct sockaddr_in src;
         socklen_t          sl  = sizeof src;
         ssize_t            len = recvfrom(sock, in_buf, sizeof in_buf, 0, (struct sockaddr*)&src, &sl);
         const auto         now = std::chrono::steady_clock::now();
 
-        if (len > 0 and (not vm.count("source") or src.sin_addr.s_addr == source_addr.s_addr) and len % 4 == 0) {
+        bool usable = len > 0 and (not vm.count("source") or src.sin_addr.s_addr == source_addr.s_addr) and
+                      len % 4 == 0;
+        // Of DIFI only signal data and context; version, flow control and link
+        // establishment packets are not converted
+        const int difi_class = usable ? difi_packet_class((const uint8_t*)in_buf, (size_t)len) : -1;
+        if (difi_class > DIFI_SAMPLE_COUNT_CONTEXT) {
+            n_other++;
+            usable = false;
+        }
+
+        if (usable) {
             const size_t words = (size_t)len / 4;
+            if (difi_class >= 0)
+                difi_clear_scaling_level((uint8_t*)in_buf, (size_t)len);
             memcpy(work, in_buf, (size_t)len);
             const unsigned pad_bits = vita49_pad_bit_count((const uint8_t*)work, (size_t)len);
             vita49_clear_pad_bit_count((uint8_t*)work, (size_t)len);
@@ -285,6 +389,9 @@ int main(int argc, char* argv[]) {
             }
 
             if (rv >= 0) {
+                if (difi_class >= 0 and in.header.packet_type == VRT_PT_IF_CONTEXT and
+                    in.if_context.has.timestamp_adjustment)
+                    in.if_context.timestamp_adjustment = difi_fs_to_ps(in.if_context.timestamp_adjustment);
                 const uint32_t sid = vrt_has_stream_id(&in.header) ? in.fields.stream_id : 0;
                 if (not have_stream and (is_data_type(in.header.packet_type) or
                                          in.header.packet_type == VRT_PT_IF_CONTEXT)) {
@@ -293,6 +400,13 @@ int main(int argc, char* argv[]) {
                     std::cout << boost::format("# Converting incoming Stream ID 0x%08x from %s") % stream_id %
                                      inet_ntoa(src.sin_addr)
                               << std::endl;
+                }
+
+                if (have_stream and sid == stream_id and difi_class >= 0 and not reported_difi) {
+                    std::cout << boost::format("# DIFI stream, Information Class 0x%04x") %
+                                     in.fields.class_id.information_class_code
+                              << std::endl;
+                    reported_difi = true;
                 }
 
                 if (have_stream and sid == stream_id and in.header.packet_type == VRT_PT_IF_CONTEXT) {
@@ -325,10 +439,18 @@ int main(int argc, char* argv[]) {
                     // a stale measurement would be worse than none
                     merged.has.rf_reference_frequency_offset = c.has.rf_reference_frequency_offset;
                     merged.rf_reference_frequency_offset     = c.rf_reference_frequency_offset;
+                    if (c.has.state_and_event_indicators) {
+                        const struct vrt_state_and_event& se = c.state_and_event_indicators;
+                        over_range  = over_range or (se.has.over_range and se.over_range);
+                        sample_loss = sample_loss or (se.has.sample_loss and se.sample_loss);
+                    }
                     // A new sample rate invalidates the sample-counted time line
                     if (have_ctx and merged.sample_rate != in_ctx.sample_rate) {
                         restart_output();
                         have_anchor = false;
+                        if (in_ctx.sample_rate > 0)
+                            anchor_time = vrt_time_add_samples(anchor_time, since_anchor, in_ctx.sample_rate);
+                        since_anchor = 0;
                     }
                     in_ctx   = merged;
                     have_ctx = true;
@@ -371,9 +493,13 @@ int main(int argc, char* argv[]) {
                             warned_format = false;
                         }
                     }
-                    if (ctx_dirty)
-                        send_context(to_unix(in.fields.integer_seconds_timestamp,
-                                             in.fields.fractional_seconds_timestamp));
+                    if (ctx_dirty) {
+                        struct vrt_time_ps t;
+                        if (not packet_time(in, in_ctx.has.sample_rate ? in_ctx.sample_rate : 0, &t))
+                            t = have_anchor ? vrt_time_add_samples(anchor_time, since_anchor, in_ctx.sample_rate)
+                                            : vrt_time_now();
+                        send_context(t);
+                    }
 
                 } else if (have_stream and sid == stream_id and is_data_type(in.header.packet_type)) {
                     n_in_data++;
@@ -385,25 +511,23 @@ int main(int argc, char* argv[]) {
                             warned_rate = true;
                         }
                     } else {
-                        // Packet loss, from the packet count
-                        if (expect_count >= 0 and in.header.packet_count != expect_count) {
-                            n_lost += (uint64_t)((in.header.packet_count - expect_count + 16) % 16);
-                            restart_output();
-                            have_anchor = false;
-                        }
-                        expect_count = (in.header.packet_count + 1) % 16;
+                        // Packets lost, from the packet count
+                        const int lost = expect_count < 0 ? 0 : (in.header.packet_count - expect_count + 16) % 16;
 
                         struct vrt_time_ps t_in;
-                        if (in.header.tsf == VRT_TSF_REAL_TIME and in.header.tsi != VRT_TSI_NONE) {
-                            in_tsi = in.header.tsi;
-                            t_in   = to_unix(in.fields.integer_seconds_timestamp,
-                                             in.fields.fractional_seconds_timestamp);
-                        } else {
-                            if (not warned_tsf)
-                                std::cerr << "# Data packets have no real-time timestamp; "
+                        in_tsi = in.header.tsi;
+                        const bool has_time = packet_time(in, rate, &t_in);
+                        if (not has_time) {
+                            if (not warned_tsf and not ignore_timestamps)
+                                std::cerr << "# Data packets have no absolute timestamp; "
                                              "using the host clock instead." << std::endl;
                             warned_tsf = true;
-                            t_in       = vrt_time_now();
+                            // Arrival times jitter, so the host clock sets only the start and
+                            // the time after a loss, and never goes back over samples already sent
+                            t_in = vrt_time_now();
+                            const struct vrt_time_ps counted = vrt_time_add_samples(anchor_time, since_anchor, rate);
+                            if (vrt_time_before(t_in, counted))
+                                t_in = counted;
                         }
 
                         const size_t n_items =
@@ -412,53 +536,67 @@ int main(int argc, char* argv[]) {
                         const size_t n_samps = n_items / 2;
 
                         // Count samples from the last anchor rather than copying each
-                        // packet's timestamp, so latch jitter in the source (a few ns)
-                        // does not reach the output. A jump of more than half a
-                        // sample is a discontinuity and sets a new anchor.
-                        if (have_anchor) {
-                            const int64_t d =
-                                vrt_time_diff_ps(t_in, vrt_time_add_samples(anchor_time, since_anchor, rate));
-                            if (std::llabs(d) > (int64_t)(0.5e12 / rate)) {
-                                n_discont++;
-                                restart_output();
-                                have_anchor = false;
-                            }
-                        }
-                        if (not have_anchor) {
-                            anchor_time  = t_in;
-                            since_anchor = 0;
-                            have_anchor  = true;
-                        }
+                        // packet's timestamp, so latch jitter and a coarse clock in the
+                        // source do not reach the output. A jump of more than half a
+                        // sample and the tolerance is a discontinuity and sets a new anchor.
+                        const int64_t tolerance = (int64_t)std::max(0.5e12 / rate, tolerance_us * 1e6);
+                        const int64_t d = have_anchor and has_time
+                            ? vrt_time_diff_ps(t_in, vrt_time_add_samples(anchor_time, since_anchor, rate)) : 0;
+                        const bool jump = std::llabs(d) > tolerance;
 
-                        for (size_t i = 0; i < n_samps; i++) {
-                            if (out_fill == 0)
-                                out_time = vrt_time_add_samples(anchor_time, since_anchor + i, rate);
-                            vita49_put_ci16_le((uint8_t*)&out_body[out_fill], items[2 * i], items[2 * i + 1]);
-                            out_fill++;
-                            if (out_fill == VRT_SAMPLES_PER_PACKET) {
-                                p.header.packet_count                 = (uint8_t)(out_count % 16);
-                                p.fields.integer_seconds_timestamp    = (uint32_t)out_time.seconds;
-                                p.fields.fractional_seconds_timestamp = out_time.frac_ps;
-                                zmq_msg_t msg;
-                                zmq_msg_init_size(&msg, SIZE * 4);
-                                int32_t wrv = vrt_write_packet(&p, zmq_msg_data(&msg), SIZE, true);
-                                if (wrv < 0) {
-                                    fprintf(stderr, "Failed to write data packet: %s\n", vrt_string_error(wrv));
-                                    zmq_msg_close(&msg);
-                                } else {
-                                    zmq_msg_send(&msg, zmq_out, 0);
-                                    zmq_msg_close(&msg);
+                        // A packet that arrives late, or twice: its place has been filled already
+                        const bool late = zero_fill and lost >= 8 and d < -tolerance and d > -MAX_FILL_PS;
+                        if (late) {
+                            n_late++;
+                        } else {
+                            n_lost += (uint64_t)lost;
+                            if (lost == 0 and jump)
+                                n_discont++;
+                            expect_count = (in.header.packet_count + 1) % 16;
+
+                            if (have_anchor and (lost > 0 or jump)) {
+                                uint64_t fill = 0;
+                                bool     exact = not has_time; // the sample count still gives the time
+                                if (zero_fill and not has_time) {
+                                    fill = (uint64_t)lost * last_samps;
+                                } else if (zero_fill and d > 0 and d < MAX_FILL_PS) {
+                                    // Whole packets if the time agrees, since the timestamps can be
+                                    // coarse. The packet count does not show multiples of 16.
+                                    fill = (uint64_t)std::llround(d * 1e-12 * rate);
+                                    if (last_samps > 0) {
+                                        const int64_t wraps =
+                                            std::llround(((double)fill / (double)last_samps - lost) / 16);
+                                        const int64_t whole = (lost + 16 * wraps) * (int64_t)last_samps;
+                                        if (whole > 0 and std::abs((double)d - 1e12 * (double)whole / rate) <=
+                                                              (double)tolerance) {
+                                            fill  = (uint64_t)whole;
+                                            exact = true;
+                                        }
+                                    }
                                 }
-                                if (progress)
-                                    show_progress_stats(now, &last_update, &last_update_samps, out_body.data(),
-                                                        VRT_SAMPLES_PER_PACKET, channel);
-                                out_count++;
-                                n_out++;
-                                out_fill = 0;
+                                if (fill > 0) {
+                                    output_samples(nullptr, fill, rate);
+                                    n_filled += fill;
+                                    n_fills++;
+                                    sample_loss = true;
+                                    have_anchor = exact;
+                                } else {
+                                    restart_output();
+                                    have_anchor = false;
+                                }
+                            } else if (have_anchor) {
+                                max_deviation = std::max(max_deviation, (int64_t)std::llabs(d));
                             }
+                            if (not have_anchor) {
+                                anchor_time  = t_in;
+                                since_anchor = 0;
+                                have_anchor  = true;
+                            }
+
+                            output_samples(items.data(), n_samps, rate);
+                            last_samps = n_samps;
+                            n_samples += n_samps;
                         }
-                        since_anchor += n_samps;
-                        n_samples += n_samps;
                     }
                 } else {
                     n_other++;
@@ -483,10 +621,16 @@ int main(int argc, char* argv[]) {
                   << boost::format("# Lost %llu packets, %llu timestamp discontinuities, %llu data packets "
                                    "before a usable context\n") %
                          n_lost % n_discont % n_no_ctx
+                  << boost::format("# Largest timestamp deviation within the tolerance: %.3f us\n") %
+                         (max_deviation / 1e6)
                   << boost::format("# Sent %llu packets of %u samples (%llu samples converted, %llu dropped at "
                                    "gaps)") %
                          n_out % VRT_SAMPLES_PER_PACKET % n_samples % n_dropped_samples
                   << std::endl;
+        if (zero_fill)
+            std::cout << boost::format("# Filled %llu gaps with %llu zero samples, %llu late packets ignored") %
+                             n_fills % n_filled % n_late
+                      << std::endl;
     }
 
     close(sock);
