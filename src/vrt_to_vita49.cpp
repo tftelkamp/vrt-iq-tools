@@ -132,7 +132,7 @@ int main(int argc, char* argv[]) {
         // Output
         ("udp-address", po::value<std::string>(&udp_address)->default_value("127.0.0.1"), "destination address (unicast or multicast)")
         ("udp-port", po::value<uint16_t>(&udp_port)->default_value(50000), "destination UDP port")
-        ("ttl", po::value<int>(&ttl)->default_value(1), "IP TTL / multicast hops")
+        ("ttl", po::value<int>(&ttl), "IP TTL, 1 to 255 (default: 1 for multicast, the system default for unicast)")
         ("interface", po::value<std::string>(&interface_address), "local address of the interface to send multicast on")
         ("progress", "periodically display rates and clipping")
         ("stats", "show statistics on exit")
@@ -380,10 +380,17 @@ int main(int argc, char* argv[]) {
         std::cerr << "Invalid UDP address: " << udp_address << std::endl;
         return EXIT_FAILURE;
     }
-    setsockopt(sock, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);
+    if (vm.count("ttl") && (ttl < 1 || ttl > 255)) {
+        std::cerr << "--ttl must be 1 to 255." << std::endl;
+        return EXIT_FAILURE;
+    }
     if (IN_MULTICAST(ntohl(dest.sin_addr.s_addr))) {
-        unsigned char mttl = (unsigned char)ttl;
-        setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, &mttl, sizeof mttl);
+        // Multicast stays on the local network unless asked otherwise
+        unsigned char mttl = vm.count("ttl") ? (unsigned char)ttl : 1;
+        if (setsockopt(sock, IPPROTO_IP, IP_MULTICAST_TTL, &mttl, sizeof mttl) < 0) {
+            perror("IP_MULTICAST_TTL");
+            return EXIT_FAILURE;
+        }
         if (vm.count("interface")) {
             struct in_addr ifaddr;
             if (inet_pton(AF_INET, interface_address.c_str(), &ifaddr) != 1) {
@@ -391,6 +398,11 @@ int main(int argc, char* argv[]) {
                 return EXIT_FAILURE;
             }
             setsockopt(sock, IPPROTO_IP, IP_MULTICAST_IF, &ifaddr, sizeof ifaddr);
+        }
+    } else if (vm.count("ttl")) {
+        if (setsockopt(sock, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) < 0) {
+            perror("IP_TTL");
+            return EXIT_FAILURE;
         }
     }
     int sndbuf = 8 << 20;
