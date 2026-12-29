@@ -147,6 +147,8 @@ if(AIRSPYHF_LIBRARY)
   add_executable(airspyhf_to_vrt src/airspyhf_to_vrt.cpp)
   target_include_directories(airspyhf_to_vrt PRIVATE ${AIRSPYHF_INCLUDE_DIR})
   target_link_libraries(airspyhf_to_vrt PRIVATE ${AIRSPYHF_LIBRARY})
+  # lets GCC vectorize the conversion to 16 bits
+  target_compile_options(airspyhf_to_vrt PRIVATE -fno-trapping-math)
 else()
   message(
     WARNING "Airspy HF+ library not found, not building airspyhf_to_vrt")

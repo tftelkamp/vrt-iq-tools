@@ -156,7 +156,7 @@ airspy_to_vrt: src/airspy_to_vrt.cpp
 		$(BOOSTLIBS) -lpthread -lzmq -lvrt -lairspy
 
 airspyhf_to_vrt: src/airspyhf_to_vrt.cpp
-		${CXX} -O3 $(INCLUDES) $(LIBS) $(CFLAGS) src/airspyhf_to_vrt.cpp -o airspyhf_to_vrt \
+		${CXX} -O3 -fno-trapping-math $(INCLUDES) $(LIBS) $(CFLAGS) src/airspyhf_to_vrt.cpp -o airspyhf_to_vrt \
 		$(BOOSTLIBS) -lpthread -lzmq -lvrt -lairspyhf
 
 hackrf_to_vrt: src/hackrf_to_vrt.cpp

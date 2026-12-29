@@ -108,19 +108,29 @@ int parse_u64(const char* s, uint64_t* const value) {
 // rate (measured with firmware R3.0.6-CD: 9 dB at 384 kS/s, 13 dB at 256 kS/s,
 // 16 dB at 192 kS/s). Without a signal the receiver noise is then less than one
 // int16 step. The library does not report that gain; --scale makes up for it.
-static inline int16_t float_to_int16(float value, float scale, uint64_t* clipped)
+//
+// Converts count values and returns how many were clipped. This runs for every
+// sample, so the loop has no branches and no calls, for the compiler to
+// vectorize it (GCC needs -fno-trapping-math for that). Adding 1.5 * 2^23
+// leaves the value, rounded to the nearest integer (ties to even, like
+// lrintf()), in the low bits of the float. This does not survive -ffast-math.
+static uint32_t float_to_int16(const float* __restrict in, int16_t* __restrict out, size_t count, float scale)
 {
-    const float scaled = value * scale;
+    uint32_t clipped = 0;
 
-    if (scaled >= 32767.0f) {
-        (*clipped)++;
-        return 32767;
+    for (size_t i = 0; i < count; i++) {
+        float value = in[i] * scale;
+
+        clipped += (value >= 32767.0f) | (value <= -32768.0f);
+        value = value < 32767.0f ? value : 32767.0f;
+        value = value > -32768.0f ? value : -32768.0f;
+        value += 12582912.0f;
+
+        int32_t bits;
+        memcpy(&bits, &value, sizeof(bits));
+        out[i] = (int16_t)bits;
     }
-    if (scaled <= -32768.0f) {
-        (*clipped)++;
-        return -32768;
-    }
-    return (int16_t)lrintf(scaled);
+    return clipped;
 }
 
 int rx_callback(airspyhf_transfer_t* transfer)
@@ -133,13 +143,9 @@ int rx_callback(airspyhf_transfer_t* transfer)
         return 0;
 
     const size_t count = (size_t)transfer->sample_count;
-    uint64_t clipped = 0;
 
     rx->converted.resize(2*count);
-    for (size_t i = 0; i < count; i++) {
-        rx->converted[2*i]   = float_to_int16(transfer->samples[i].re, rx->scale, &clipped);
-        rx->converted[2*i+1] = float_to_int16(transfer->samples[i].im, rx->scale, &clipped);
-    }
+    const uint32_t clipped = float_to_int16(&transfer->samples[0].re, rx->converted.data(), 2*count, rx->scale);
     if (clipped > 0)
         rx->clipped += clipped;
 
@@ -183,6 +189,7 @@ int main(int argc, char* argv[])
         ("agc-threshold", po::value<std::string>(&agc_threshold)->default_value("low"), "HF AGC threshold, low or high (AGC on)")
         ("scale", po::value<double>(&scale_db)->default_value(0.0), "digital gain in dB applied before the conversion to 16 bits")
         ("ppb", po::value<int32_t>(&ppb), "frequency calibration in ppb, for this run (default is the value stored in the device)")
+        ("light-iq-balancer", "use less CPU for the IQ correction at zero IF sample rates, with less averaging")
         ("progress", "periodically display short-term bandwidth")
         ("stats", "show average bandwidth on exit")
         ("priority", po::value<int>(&rt_priority)->implicit_value(50), "realtime (SCHED_RR) scheduling, optionally with priority 1-99 (default 50)")
@@ -221,6 +228,7 @@ int main(int argc, char* argv[])
     bool hf_lna        = vm.count("lna") > 0;
     bool hf_agc        = vm.count("agc") > 0;
     bool set_ppb       = vm.count("ppb") > 0;
+    bool light_iq      = vm.count("light-iq-balancer") > 0;
 
     if (serial_number) {
         if (parse_u64(dev_given.c_str(), &serial_number_val) != AIRSPYHF_SUCCESS) {
@@ -340,6 +348,19 @@ int main(int argc, char* argv[])
     // frequency and shifts the samples back, so an LO spur sits 5 kHz off centre.
     fprintf(stderr, "Sample rate: %f MS/s IQ (%s)\n", sample_rate_u32 * 0.000001f,
         airspyhf_is_low_if(device) ? "low IF" : "zero IF");
+
+    // The library corrects the IQ imbalance at zero-IF rates. It has lighter
+    // settings for ARM, but only selects them on 32 bit systems. These are the
+    // same values. Set them before streaming starts: the library reallocates a
+    // buffer that its sample thread uses.
+    if (light_iq) {
+        if (airspyhf_is_low_if(device))
+            fprintf(stderr, "IQ balancer: not used at this sample rate (low IF)\n");
+        else if (airspyhf_iq_balancer_configure(device, 4, 2, 1, 4) != AIRSPYHF_SUCCESS)
+            fprintf(stderr, "airspyhf_iq_balancer_configure() failed\n");
+        else
+            fprintf(stderr, "IQ balancer: light\n");
+    }
 
     airspyhf_read_partid_serialno_t read_partid_serialno;
 
@@ -511,7 +532,9 @@ int main(int argc, char* argv[])
 
         vrt_rx_block block;
 
-        if (vrt_rx_pop(&rx.queue, &block, &time_first_sample, std::chrono::milliseconds(1))) {
+        // A new block ends the wait early. The timeout only bounds how long
+        // merged packets wait, and waking up more often costs CPU.
+        if (vrt_rx_pop(&rx.queue, &block, &time_first_sample, std::chrono::milliseconds(10))) {
 
             packetizer.feed(block, [&](uint64_t packet_first_sample, bool after_gap) {
 
